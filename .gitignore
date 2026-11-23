@@ -1,0 +1,5 @@
+/vhound
+/dist/
+*.test
+*.out
+.claude/
