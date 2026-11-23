@@ -10,11 +10,15 @@ func fp(status int, body, vhost string) *Fingerprint {
 	return fingerprint(&Response{Status: status, Header: http.Header{}, Body: []byte(body)}, vhost)
 }
 
-func TestNormalizeMasksHostAndLabel(t *testing.T) {
-	got := string(normalize([]byte("Welcome to DEV.corp.htb! Tenant dev not found; dev-tools stays"), "dev.corp.htb"))
-	want := "welcome to vhoundhost! tenant vhoundlabel not found; dev-tools stays"
-	if got != want {
+func TestNormalizeMasksHost(t *testing.T) {
+	got := string(normalize([]byte("Welcome to DEV.corp.htb! Tenant dev not found"), "dev.corp.htb"))
+	if want := "welcome to vhoundhost! tenant dev not found"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	// Bare names are ordinary words too and are left alone.
+	got = string(normalize([]byte("This site is not configured"), "site"))
+	if want := "this site is not configured"; got != want {
+		t.Errorf("bare name: got %q, want %q", got, want)
 	}
 }
 
@@ -42,37 +46,37 @@ func TestSimilarity(t *testing.T) {
 	}
 }
 
-func TestGroupCalibration(t *testing.T) {
-	tiny := `{"error":"unknown tenant","rid":"%s"}`
+func TestTemplateTinyDynamicPage(t *testing.T) {
+	// Two of seven words change per request: the echoed label and an id.
+	tiny := `{"error":"unknown tenant","tenant":"%s","rid":"%s"}`
 	g := newGroup("t", []probe{
-		{fp: fp(200, fmt.Sprintf(tiny, "a81f"), "r1.x")},
-		{fp: fp(200, fmt.Sprintf(tiny, "77c0"), "r2.x")},
-		{fp: fp(200, fmt.Sprintf(tiny, "e3d9"), "r3.x")},
+		{fp: fp(200, fmt.Sprintf(tiny, "k3x9q2", "a81f"), "k3x9q2.x")},
+		{fp: fp(200, fmt.Sprintf(tiny, "p0z7m1", "77c0"), "p0z7m1.x")},
+		{fp: fp(200, fmt.Sprintf(tiny, "w5n8b4", "e3d9"), "w5n8b4.x")},
 	})
-	if g.threshold >= g.selfSim {
-		t.Fatalf("threshold %.2f not below self similarity %.2f", g.threshold, g.selfSim)
+	if !g.match(fp(200, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
+		t.Error("catch-all response was not matched")
 	}
-	if m, _ := g.match(fp(200, fmt.Sprintf(tiny, "0b5e"), "dev.x")); !m {
-		t.Error("dynamic catch-all response was not matched")
-	}
-	if m, _ := g.match(fp(200, `{"status":"ok","service":"billing","version":"2.4.1"}`, "billing.x")); m {
+	if g.match(fp(200, `{"status":"ok","service":"billing","version":"2.4.1"}`, "billing.x")) {
 		t.Error("distinct response was matched")
 	}
-	if m, _ := g.match(fp(404, fmt.Sprintf(tiny, "0b5e"), "dev.x")); m {
+	if g.match(fp(404, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
 		t.Error("different status was matched")
 	}
 }
 
-func TestStaticGroupIsStrict(t *testing.T) {
-	page := "<html><title>Default</title><body>" + repeat("welcome to the default server page ", 40) + "</body></html>"
+func TestTemplateStaticPage(t *testing.T) {
+	body := repeat("welcome to the default server page ", 40)
+	page := "<html><title>Default</title><body>" + body + "</body></html>"
 	g := newGroup("t", []probe{{fp: fp(200, page, "a.x")}, {fp: fp(200, page, "b.x")}})
-	if g.threshold != maxThreshold {
-		t.Fatalf("threshold %.2f, want %.2f", g.threshold, maxThreshold)
+	if !g.match(fp(200, page+"<!-- 1700000000 -->", "c.x")) {
+		t.Error("default page with one extra token was not matched")
 	}
-	// Same template with a different title is a different site.
-	other := fp(200, "<html><title>Staging</title><body>"+repeat("welcome to the default server page ", 40)+"</body></html>", "staging.x")
-	if m, _ := g.match(other); m {
+	if g.match(fp(200, "<html><title>Staging</title><body>"+body+"</body></html>", "staging.x")) {
 		t.Error("page with a different title was matched")
+	}
+	if g.match(fp(200, "<html><title>Default</title><body>"+body+repeat("internal build artifacts and release notes ", 10)+"</body></html>", "dev.x")) {
+		t.Error("default template with a lot more content was matched")
 	}
 }
 

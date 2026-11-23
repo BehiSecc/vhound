@@ -5,20 +5,15 @@ import (
 	"fmt"
 	"hash/fnv"
 	"html"
-	"net"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
 )
 
-// Placeholders that replace the requested hostname and its first label
-// before comparing pages, so catch-alls that echo the Host header still
-// look identical.
-const (
-	hostToken  = "vhoundhost"
-	labelToken = "vhoundlabel"
-)
+// hostToken replaces the requested hostname before pages are compared, so
+// catch-alls that echo the Host header still look identical.
+const hostToken = "vhoundhost"
 
 const (
 	shingleSize = 3     // words per shingle
@@ -64,50 +59,20 @@ func fingerprint(r *Response, vhost string) *Fingerprint {
 // HashString returns the body hash as hex.
 func (f *Fingerprint) HashString() string { return fmt.Sprintf("%016x", f.Hash) }
 
-// normalize lowercases b and masks every occurrence of vhost and of its
-// first label (as a whole word).
+// normalize lowercases b and masks every occurrence of vhost.
+//
+// Only dotted names are masked: a bare name such as "site" or a label like
+// "admin" also occurs as an ordinary word, and masking it would make a
+// catch-all page look different from the baseline. Pages that echo bare
+// names or labels are still caught, because the random probes echo random
+// names and calibration treats that as normal variation.
 func normalize(b []byte, vhost string) []byte {
 	out := bytes.ToLower(b)
 	v := strings.ToLower(vhost)
-	if v == "" {
+	if !strings.Contains(v, ".") {
 		return out
 	}
-	out = bytes.ReplaceAll(out, []byte(v), []byte(hostToken))
-	if i := strings.IndexByte(v, '.'); i > 0 && net.ParseIP(v) == nil {
-		out = replaceWord(out, v[:i], labelToken)
-	}
-	return out
-}
-
-func isWordByte(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c >= utf8.RuneSelf
-}
-
-// replaceWord replaces word where it is not part of a longer word.
-func replaceWord(b []byte, word, repl string) []byte {
-	w := []byte(word)
-	var out []byte
-	last, i := 0, 0
-	for i < len(b) {
-		j := bytes.Index(b[i:], w)
-		if j < 0 {
-			break
-		}
-		j += i
-		end := j + len(w)
-		if (j == 0 || !isWordByte(b[j-1])) && (end == len(b) || !isWordByte(b[end])) {
-			out = append(out, b[last:j]...)
-			out = append(out, repl...)
-			last = end
-			i = end
-		} else {
-			i = j + 1
-		}
-	}
-	if out == nil {
-		return b
-	}
-	return append(out, b[last:]...)
+	return bytes.ReplaceAll(out, []byte(v), []byte(hostToken))
 }
 
 func countLines(b []byte) int {

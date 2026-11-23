@@ -100,9 +100,10 @@ func verbatim(w string) bool {
 	return w == "localhost" || net.ParseIP(w) != nil
 }
 
-// IsBare reports whether h is a single-label name such as "intranet".
+// IsBare reports whether h is a single-label name such as "intranet" or
+// "localhost".
 func IsBare(h string) bool {
-	return !strings.Contains(h, ".") && !verbatim(h)
+	return !strings.Contains(h, ".") && net.ParseIP(h) == nil
 }
 
 // ValidHost reports whether h can be sent as a Host header name.

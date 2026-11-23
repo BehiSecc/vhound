@@ -146,6 +146,31 @@ func TestScanTinyDynamicCatchAll(t *testing.T) {
 	}
 }
 
+// A catch-all whose text contains candidate words ("site", "server") must
+// not turn those candidates into hits.
+func TestScanCatchAllMentioningCandidateWords(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := hostOnly(r)
+		if h == "dev.corp.test" || h == "dev" {
+			fmt.Fprint(w, "<title>Dev</title> developer tools")
+			return
+		}
+		fmt.Fprintf(w, "<html><title>Welcome</title><h1>Welcome to %s</h1><p>This site is not configured yet. "+
+			"Request %x. Ask the administrator to add a server block for this name.</p></html>", h, mrand.Uint64())
+	}))
+	defer srv.Close()
+	words := []string{"site", "administrator", "server", "welcome", "request", "dev"}
+
+	c := run(t, Config{Words: words, Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.corp.test"}) {
+		t.Errorf("with domain: hits %v", got)
+	}
+	c = run(t, Config{Words: words}, serverTarget(t, srv.URL)) // bare names
+	if got := c.hosts(); !slices.Equal(got, []string{"dev"}) {
+		t.Errorf("bare names: hits %v", got)
+	}
+}
+
 func TestScanHTTPSUsesSNIAndDiscoversCertNames(t *testing.T) {
 	var mu sync.Mutex
 	mismatch := ""

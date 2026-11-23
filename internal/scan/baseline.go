@@ -7,9 +7,17 @@ import (
 	"strings"
 )
 
-// maxThreshold is the similarity above which a page counts as the same page
-// when the baseline probes were identical to each other.
-const maxThreshold = 0.98
+const (
+	// minCoverage is the share of a template's stable shingles a page must
+	// contain to count as that template.
+	minCoverage = 0.9
+	// extraFactor and extraShare bound how much content a page may have
+	// beyond the stable part: up to 1.5x what varied between probes plus 2%
+	// of the template, plus a few shingles for one stray token.
+	extraFactor = 1.5
+	extraShare  = 0.02
+	extraFixed  = 3
+)
 
 // probe is one baseline request.
 type probe struct {
@@ -18,107 +26,112 @@ type probe struct {
 	err  error
 }
 
-// group holds responses for one kind of hostname that should not exist,
-// e.g. random names under *.example.com, plus how much they vary.
+// template is what one kind of non-existent hostname returns: the content
+// every probe shared plus how much varied between them.
+type template struct {
+	status    int
+	location  string
+	title     string
+	sameTitle bool
+	core      []uint64 // shingles present in every probe, sorted
+	maxVar    int      // most shingles a probe had outside core
+	hashes    map[uint64]bool
+	probes    []*Fingerprint
+}
+
+func (t *template) match(c *Fingerprint) bool {
+	if c.Status != t.status || c.Location != t.location {
+		return false
+	}
+	if t.hashes[c.Hash] {
+		return true
+	}
+	if t.sameTitle && c.Title != t.title {
+		return false
+	}
+	inter := intersectCount(c.shingles, t.core)
+	coverage := 1.0
+	if len(t.core) > 0 {
+		coverage = float64(inter) / float64(len(t.core))
+	}
+	extra := len(c.shingles) - inter
+	allowed := extraFactor*float64(t.maxVar) + extraShare*float64(len(t.core)) + extraFixed
+	return coverage >= minCoverage && float64(extra) <= allowed
+}
+
+// group holds the probes for one kind of hostname that should not exist,
+// e.g. random names under *.example.com.
 type group struct {
 	name      string
-	probes    []*Fingerprint
+	templates []*template
 	errs      []error
-	selfSim   float64 // lowest similarity between two probes
-	threshold float64
-	sameTitle bool
-	minWords  int
-	maxWords  int
 }
 
 func newGroup(name string, ps []probe) *group {
-	g := &group{name: name, selfSim: 1, threshold: maxThreshold}
+	g := &group{name: name}
+	byKey := map[string]*template{}
 	for _, p := range ps {
 		if p.err != nil {
 			g.errs = append(g.errs, p.err)
-		} else {
-			g.probes = append(g.probes, p.fp)
+			continue
+		}
+		key := fmt.Sprintf("%d %s", p.fp.Status, p.fp.Location)
+		t := byKey[key]
+		if t == nil {
+			t = &template{status: p.fp.Status, location: p.fp.Location, title: p.fp.Title, sameTitle: true, hashes: map[uint64]bool{}}
+			byKey[key] = t
+			g.templates = append(g.templates, t)
+		}
+		t.probes = append(t.probes, p.fp)
+		t.hashes[p.fp.Hash] = true
+		if p.fp.Title != t.title {
+			t.sameTitle = false
 		}
 	}
-	g.calibrate()
+	for _, t := range g.templates {
+		t.core = t.probes[0].shingles
+		for _, p := range t.probes[1:] {
+			t.core = intersect(t.core, p.shingles)
+		}
+		for _, p := range t.probes {
+			t.maxVar = max(t.maxVar, len(p.shingles)-len(t.core))
+		}
+	}
 	return g
 }
 
-// calibrate derives the match threshold from how much the probes differ
-// from each other: pages with random tokens get a looser threshold.
-func (g *group) calibrate() {
-	if len(g.probes) == 0 {
-		return
-	}
-	first := g.probes[0]
-	g.sameTitle = true
-	g.minWords, g.maxWords = first.Words, first.Words
-	pairs := 0
-	for i, a := range g.probes {
-		if a.Title != first.Title {
-			g.sameTitle = false
-		}
-		g.minWords = min(g.minWords, a.Words)
-		g.maxWords = max(g.maxWords, a.Words)
-		for _, b := range g.probes[i+1:] {
-			if a.Status == b.Status && a.Location == b.Location {
-				g.selfSim = math.Min(g.selfSim, similarity(a, b))
-				pairs++
-			}
+func (g *group) match(c *Fingerprint) bool {
+	for _, t := range g.templates {
+		if t.match(c) {
+			return true
 		}
 	}
-	if pairs > 0 {
-		t := g.selfSim - math.Max(0.02, (1-g.selfSim)/2)
-		g.threshold = math.Max(0, math.Min(maxThreshold, t))
-	}
-}
-
-// match reports whether c looks like one of the group's probes. It also
-// returns the highest similarity seen.
-func (g *group) match(c *Fingerprint) (bool, float64) {
-	best := 0.0
-	slack := max(3, g.maxWords-g.minWords, g.maxWords/20)
-	for _, p := range g.probes {
-		s := similarity(c, p)
-		best = math.Max(best, s)
-		if c.Status != p.Status || c.Location != p.Location {
-			continue
-		}
-		if c.Hash == p.Hash {
-			return true, 1
-		}
-		if g.sameTitle && c.Title != p.Title {
-			continue
-		}
-		if c.Words < g.minWords-slack || c.Words > g.maxWords+slack {
-			continue
-		}
-		if s >= g.threshold {
-			return true, s
-		}
-	}
-	return false, best
+	return false
 }
 
 // summary describes the group's response in a few words.
 func (g *group) summary() string {
-	if len(g.probes) == 0 {
+	if len(g.templates) == 0 {
 		if len(g.errs) > 0 {
 			return "error (" + shortErr(g.errs[0]) + ")"
 		}
 		return "no response"
 	}
-	p := g.probes[0]
-	s := fmt.Sprint(p.Status)
-	if p.Location != "" {
-		s += " → " + strings.ReplaceAll(p.Location, hostToken, "<host>")
-	} else {
-		s += " " + FormatSize(p.Length)
+	var parts []string
+	for _, t := range g.templates {
+		p := t.probes[0]
+		s := fmt.Sprint(p.Status)
+		if p.Location != "" {
+			s += " → " + strings.ReplaceAll(p.Location, hostToken, "<host>")
+		} else {
+			s += " " + FormatSize(p.Length)
+		}
+		if len(t.probes) > 1 && t.maxVar > 0 {
+			s += " (dynamic)"
+		}
+		parts = append(parts, s)
 	}
-	if g.selfSim < 1 {
-		s += fmt.Sprintf(" (dynamic, %.0f%% alike)", g.selfSim*100)
-	}
-	return s
+	return strings.Join(parts, " / ")
 }
 
 // baseline is every group collected for one target.
@@ -132,7 +145,7 @@ type baseline struct {
 func newBaseline(groups []*group) *baseline {
 	b := &baseline{groups: groups}
 	for _, g := range groups {
-		if g.name != "default" && len(g.probes) == 0 && len(g.errs) > 0 {
+		if g.name != "default" && len(g.templates) == 0 && len(g.errs) > 0 {
 			b.rejectErr = g.errs[0]
 			break
 		}
@@ -140,16 +153,57 @@ func newBaseline(groups []*group) *baseline {
 	return b
 }
 
+// match reports whether c looks like a baseline page. It also returns the
+// highest similarity to any probe, for reporting.
 func (b *baseline) match(c *Fingerprint) (bool, float64) {
 	best := 0.0
 	for _, g := range b.groups {
-		m, s := g.match(c)
-		if m {
-			return true, s
+		if g.match(c) {
+			return true, 1
 		}
-		best = math.Max(best, s)
+		for _, t := range g.templates {
+			for _, p := range t.probes {
+				best = math.Max(best, similarity(c, p))
+			}
+		}
 	}
 	return false, best
+}
+
+// intersect returns the common elements of two sorted slices.
+func intersect(a, b []uint64) []uint64 {
+	var out []uint64
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] == b[j]:
+			out = append(out, a[i])
+			i++
+			j++
+		case a[i] < b[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return out
+}
+
+func intersectCount(a, b []uint64) int {
+	n, i, j := 0, 0, 0
+	for i < len(a) && j < len(b) {
+		switch {
+		case a[i] == b[j]:
+			n++
+			i++
+			j++
+		case a[i] < b[j]:
+			i++
+		default:
+			j++
+		}
+	}
+	return n
 }
 
 const randChars = "abcdefghijklmnopqrstuvwxyz0123456789"
