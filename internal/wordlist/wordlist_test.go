@@ -2,6 +2,7 @@ package wordlist
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -52,6 +53,23 @@ func TestHostsNeverRepeat(t *testing.T) {
 	// Without a domain, words that only exist as "word.%s" are not used.
 	if got := Expand(words, nil); !reflect.DeepEqual(got, []string{"admin", "dev", "www", "www.corp.htb"}) {
 		t.Errorf("bare: got %v", got)
+	}
+}
+
+// One base domain below another: every name is still yielded once, and a
+// full name of one domain is not glued onto the other.
+func TestHostsWithNestedDomains(t *testing.T) {
+	words := []string{"dev", "a", "a.dev", "www.corp.lab", "x.dev.corp.lab", "localhost"}
+	for _, domains := range [][]string{{"corp.lab", "dev.corp.lab"}, {"dev.corp.lab", "corp.lab"}} {
+		got := Expand(words, domains)
+		sorted := slices.Clone(got)
+		slices.Sort(sorted)
+		// "dev" and "a.dev" under the inner domain are distinct, valid names.
+		want := []string{"a.corp.lab", "a.dev.corp.lab", "a.dev.dev.corp.lab", "corp.lab", "dev.corp.lab",
+			"dev.dev.corp.lab", "localhost", "www.corp.lab", "x.dev.corp.lab"}
+		if !slices.Equal(sorted, want) {
+			t.Errorf("domains %v:\ngot  %v\nwant %v", domains, sorted, want)
+		}
 	}
 }
 

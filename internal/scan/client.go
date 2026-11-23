@@ -451,19 +451,20 @@ func (p *pacer) wait(ctx context.Context) (int, error) {
 // then do not arrive as one burst again (the first time from the rate the
 // scan was really sending at, later from the paced rate). Answers to
 // requests sent before the last slow-down are ignored, so one burst counts
-// once. The slow-down is provisional until confirm or resume.
-func (p *pacer) throttled(at time.Time, delay time.Duration, epoch int, strong bool) {
+// once. The slow-down is provisional until confirm or resume. It reports
+// whether this call slowed the scan down.
+func (p *pacer) throttled(at time.Time, delay time.Duration, epoch int, strong bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if epoch != p.epoch {
-		return
+		return false
 	}
 	if p.evidence == 0 || at.Sub(p.evidenceAt) > evidenceWindow {
 		p.evidence, p.evidenceAt = 0, at
 	}
 	p.evidence++
 	if !strong && p.evidence < evidenceNeeded {
-		return
+		return false
 	}
 	p.evidence = 0
 	p.epoch++
@@ -485,6 +486,7 @@ func (p *pacer) throttled(at time.Time, delay time.Duration, epoch int, strong b
 	if next := p.last.Add(p.interval); next.After(p.next) {
 		p.next = next
 	}
+	return true
 }
 
 // confirm keeps the provisional slow-down: the answer went away after

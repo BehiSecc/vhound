@@ -22,7 +22,7 @@ import (
 
 const (
 	probesPerGroup  = 3 // random names per group when a scan starts
-	confirmProbes   = 2 // fresh random siblings requested before a hit is reported
+	confirmProbes   = 3 // fresh random siblings requested before a hit is reported
 	parallelTargets = 4
 	parallelPings   = 128
 	// maxRepeat is how many hits may share one response before the rest
@@ -38,8 +38,19 @@ const (
 	// giveUpLimit is how many hosts in a row may stay throttled through
 	// every retry before the target is abandoned.
 	giveUpLimit = 3
-	// maxExtras bounds the names learned from hits, per target.
+	// localRounds is how often a name must fail while an unrelated control
+	// name succeeds before its 5xx answer is taken as its own. Throttling
+	// fails requests by timing, not by name, and does not keep that up.
+	localRounds = 4
+	// canaryEvery is how many refused hosts pass between checks that a
+	// host which did answer still does. A refusal looks the same whether
+	// the name is unknown or the target started refusing everything.
+	canaryEvery = 200
+	// maxExtras bounds the names learned from hits, per target, and
+	// maxTwins the environment twins guessed for known names. Separate, so
+	// guesses cannot crowd out names the target actually gave away.
 	maxExtras = 1000
+	maxTwins  = 500
 )
 
 // Options control how requests are made.
@@ -283,7 +294,7 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 	}
 
 	// What the server returns for its own address, and names it gives away.
-	def := s.probes(ctx, c, ts, nil, []string{t.Host, t.Host})
+	def := s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
 	if alt := s.otherScheme(ctx, t, def); alt != "" {
 		if t.Explicit {
 			notes = append(notes, fmt.Sprintf("the port seems to speak %s; try %s://%s", alt, alt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port))))
@@ -291,7 +302,7 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 			c.close()
 			t.Scheme = alt
 			c = newClient(t, &s.cfg.Options, s.dial, s.gate, &s.stats.Requests)
-			def = s.probes(ctx, c, ts, nil, []string{t.Host, t.Host})
+			def = s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
 			notes = append(notes, "the port speaks "+alt+"; scanning it as "+alt)
 		}
 	}
@@ -315,26 +326,27 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 	bl := newBaseline(domains)
 	bl.addGroup("default", keyDefault, true, def)
 	for _, d := range domains {
-		ps := s.probes(ctx, c, ts, nil, randomSiblings(probesPerGroup, d))
+		ps := s.probes(ctx, c, ts, nil, d, randomSiblings(probesPerGroup, d))
 		bl.addGroup("*."+d, d, true, ps)
 		if s.cfg.Discovery {
 			found = appendFound(found, redirectsFound(ps, t)...)
 		}
 	}
 	if !slices.Contains(domains, keyUnknown) {
-		ps := s.probes(ctx, c, ts, nil, randomSiblings(probesPerGroup, keyUnknown))
+		ps := s.probes(ctx, c, ts, nil, keyUnknown, randomSiblings(probesPerGroup, keyUnknown))
 		bl.addGroup("unknown", keyUnknown, true, ps)
 		if s.cfg.Discovery {
 			found = appendFound(found, redirectsFound(ps, t)...)
 		}
 	}
-	bl.addGroup("bare", keyBare, true, s.probes(ctx, c, ts, nil, randomSiblings(probesPerGroup, keyBare)))
-	bl.learnRefusals()
+	bl.addGroup("bare", keyBare, true, s.probes(ctx, c, ts, nil, keyBare, randomSiblings(probesPerGroup, keyBare)))
 	if ctx.Err() != nil {
 		return
 	}
-	for _, p := range def {
-		ts.defaultOK = ts.defaultOK || p.err == nil
+	// The target's own address answered: it can serve as the canary until
+	// a real vhost is found.
+	if slices.ContainsFunc(def, func(p probe) bool { return p.err == nil }) {
+		ts.canary = t.Host
 	}
 
 	// Discovered and -hosts names come first and are remembered, so the
@@ -379,10 +391,11 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 	if len(domains) == 0 && s.list != nil {
 		info.Notes = append(info.Notes, "no base domain found: words are tried as bare hostnames (set -d)")
 	}
-	if err := bl.refusal["reject"]; err != nil {
+	refusals := bl.refusals()
+	if err := refusals["reject"]; err != nil {
 		info.Notes = append(info.Notes, "unknown hostnames are refused ("+shortErr(err)+"); hosts refused the same way count as not found")
 	}
-	if bl.refusal["timeout"] != nil {
+	if refusals["timeout"] != nil {
 		info.Notes = append(info.Notes, "unknown hostnames get no answer; hosts that time out count as not found (slow: consider a shorter -timeout)")
 	}
 	for _, status := range []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout} {
@@ -471,34 +484,46 @@ func (s *scanner) otherScheme(ctx context.Context, t target.Target, def []probe)
 }
 
 // probes requests each host, one after another: a burst of requests at
-// the start of a scan is what trips rate limits first. bl is nil while the
-// baseline is still being built.
-func (s *scanner) probes(ctx context.Context, c *client, ts *targetState, bl *baseline, hosts []string) []probe {
+// the start of a scan is what trips rate limits first. The hosts are
+// random members of the group with this key. bl is nil while the baseline
+// is still being built.
+func (s *scanner) probes(ctx context.Context, c *client, ts *targetState, bl *baseline, key string, hosts []string) []probe {
 	out := make([]probe, 0, len(hosts))
 	for _, h := range hosts {
 		if ctx.Err() != nil {
 			break
 		}
-		out = append(out, s.probeOne(ctx, c, ts, bl, h))
+		out = append(out, s.probeOne(ctx, c, ts, bl, key, h))
 	}
 	return out
 }
 
 // probeOne requests a random hostname. A 429/5xx answer is waited out and
-// asked again: if it goes away the server was throttling and the scan
-// slows down; if it stays while the baseline is being built, it is the
-// server's steady answer for unknown hosts (except 429, which never is).
-func (s *scanner) probeOne(ctx context.Context, c *client, ts *targetState, bl *baseline, host string) probe {
+// asked again. If it stays, it is either how such names are answered or
+// the server is in trouble. While the baseline is built it is taken as
+// the server's steady answer (except 429, which never is). During the
+// scan a control request to an unrelated name decides: if that one is
+// fine, this is how the group's names answer; if not, the server is
+// throttling.
+func (s *scanner) probeOne(ctx context.Context, c *client, ts *targetState, bl *baseline, key, host string) probe {
 	resp, err := c.DoRetry(ctx, host)
 	if err != nil {
 		return probe{host: host, err: err}
 	}
-	known := func(status int) bool { return ts.isSteady(status) || bl != nil && bl.hasStatus(status) }
-	waited := false
+	known := func(status int) bool {
+		if bl == nil {
+			return ts.isSteady(keyDefault, status)
+		}
+		return ts.isSteady(key, status) || bl.knows(key, status)
+	}
+	waited, mine := false, false
 	for try := 0; try < 2 && transient(resp.Status) && !known(resp.Status); try++ {
-		// While the baseline is built requests go out one at a time, so a
-		// single such answer is already strong evidence of throttling.
-		c.pace.throttled(resp.at, retryDelay(resp), resp.epoch, bl == nil)
+		// Baseline probes go out one at a time, far slower than the scan
+		// itself, so they say nothing about the rate the server tolerates:
+		// they just wait and ask again.
+		if bl != nil && c.pace.throttled(resp.at, retryDelay(resp), resp.epoch, false) {
+			mine = true
+		}
 		waited = true
 		if !sleepUntil(ctx, resp.at.Add(retryDelay(resp))) {
 			return probe{host: host, err: ctx.Err()}
@@ -509,19 +534,64 @@ func (s *scanner) probeOne(ctx context.Context, c *client, ts *targetState, bl *
 	}
 	switch {
 	case !transient(resp.Status):
-		if waited {
+		if waited && bl != nil {
 			s.slowed(c, ts)
 		}
 	case known(resp.Status):
-		c.pace.resume()
-	case bl == nil && resp.Status != http.StatusTooManyRequests:
-		ts.setSteady(resp.Status)
-		c.pace.resume()
+		if mine {
+			c.pace.resume()
+		}
+	case bl == nil:
+		if resp.Status == http.StatusTooManyRequests {
+			return probe{host: host, err: &StatusError{Status: resp.Status}}
+		}
+		ts.setSteady(keyDefault, resp.Status)
+	case !bl.isGlobal(key) && s.answersSo(ctx, c, bl, key, host):
+		// A subtree of its own (a wildcard with a dead backend, say) that
+		// answers every name this way. The global groups never learn a
+		// 5xx during the scan: for them it means throttling.
+		ts.setSteady(key, resp.Status)
+		if mine {
+			c.pace.resume()
+		}
 	default:
 		s.slowed(c, ts)
 		return probe{host: host, err: &StatusError{Status: resp.Status}}
 	}
 	return probe{host: host, resp: resp}
+}
+
+// answersSo reports whether host steadily gets a 429/5xx answer while the
+// rest of the server is fine: over several rounds, an unrelated control
+// name must succeed every time and host must fail every time.
+func (s *scanner) answersSo(ctx context.Context, c *client, bl *baseline, key, host string) bool {
+	for range localRounds {
+		if s.serverWide(ctx, c, bl, key) {
+			return false
+		}
+		r, err := c.Do(ctx, host)
+		if err != nil || !transient(r.Status) {
+			return false
+		}
+	}
+	return true
+}
+
+// serverWide asks for a name unrelated to key and reports whether it, too,
+// gets a 429/5xx answer the target is not known for. That tells a server
+// in trouble from a host, or a whole subtree, that simply answers so.
+func (s *scanner) serverWide(ctx context.Context, c *client, bl *baseline, key string) bool {
+	host, ckey := randomSiblings(1, keyUnknown)[0], keyUnknown
+	if key == keyUnknown {
+		host, ckey = c.t.Host, keyDefault
+	}
+	r, err := c.Do(ctx, host)
+	if err != nil {
+		// Refused the way such names always are: the server is fine. Any
+		// other failure is trouble.
+		return !bl.refuses(ckey, err)
+	}
+	return transient(r.Status) && !bl.knows(ckey, r.Status)
 }
 
 // slowed keeps the slow-down that followed a 429/5xx answer, now that it
@@ -637,16 +707,17 @@ func retryDelay(r *Response) time.Duration {
 // fetch requests host for a candidate. Failures the target is not known
 // for are retried once; 429/5xx answers go through recover.
 func (s *scanner) fetch(ctx context.Context, c *client, bl *baseline, ts *targetState, host string) (*Response, error) {
+	key := siblingKey(host)
 	resp, err := c.Do(ctx, host)
-	if err != nil && ctx.Err() == nil && !bl.refuses(err) {
+	if err != nil && ctx.Err() == nil && !bl.refuses(key, err) {
 		resp, err = c.Do(ctx, host)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if transient(resp.Status) && !bl.hasStatus(resp.Status) {
-		c.pace.throttled(resp.at, retryDelay(resp), resp.epoch, false)
-		return s.recover(ctx, c, bl, ts, host, resp)
+	if transient(resp.Status) && !bl.knows(key, resp.Status) {
+		mine := c.pace.throttled(resp.at, retryDelay(resp), resp.epoch, false)
+		return s.recover(ctx, c, bl, ts, host, key, resp, mine)
 	}
 	return resp, nil
 }
@@ -663,17 +734,17 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 	}
 }
 
-// recover handles a 429/5xx answer that unknown hosts do not normally get.
-// It waits and asks again. If the answer went away, the server was
-// throttling. If it stays but a random sibling is fine, this host really
-// answers that way, and the answer is returned to be judged like any
-// other. If the sibling gets it too, the whole server is throttling: slow
-// down and try again. One host recovers at a time, so a throttled burst
-// does not become a burst of retries.
-func (s *scanner) recover(ctx context.Context, c *client, bl *baseline, ts *targetState, host string, resp *Response) (*Response, error) {
+// recover handles a 429/5xx answer that names like host do not normally
+// get. It waits and asks again. If the answer went away, the server was
+// throttling. If it stays, and keeps staying while an unrelated control
+// name keeps succeeding, this host (or its whole subtree) really answers
+// that way, and the answer is returned to be judged like any other.
+// Otherwise the server is throttling: slow down and try again. One host
+// recovers at a time, so a throttled burst does not become a burst of
+// retries. mine says whether this answer already slowed the scan down.
+func (s *scanner) recover(ctx context.Context, c *client, bl *baseline, ts *targetState, host, key string, resp *Response, mine bool) (*Response, error) {
 	ts.recovering.Lock()
 	defer ts.recovering.Unlock()
-	usual := func(r *Response) bool { return !transient(r.Status) || bl.hasStatus(r.Status) }
 	for range recoverTries {
 		if !sleepUntil(ctx, resp.at.Add(retryDelay(resp))) {
 			return nil, ctx.Err()
@@ -682,19 +753,19 @@ func (s *scanner) recover(ctx context.Context, c *client, bl *baseline, ts *targ
 		if err != nil {
 			return nil, err
 		}
-		if usual(again) {
+		if !transient(again.Status) {
 			s.slowed(c, ts)
 			return again, nil
 		}
-		sib, err := c.Do(ctx, randomSiblings(1, siblingKey(host))[0])
-		switch {
-		case err != nil && bl.refuses(err), err == nil && usual(sib):
-			c.pace.resume() // only this host answers 5xx
+		if bl.knows(key, again.Status) || s.answersSo(ctx, c, bl, key, host) {
+			if mine {
+				c.pace.resume()
+			}
 			return again, nil
-		case err != nil:
-			return nil, err
 		}
-		c.pace.throttled(again.at, retryDelay(again), again.epoch, true)
+		if c.pace.throttled(again.at, retryDelay(again), again.epoch, true) {
+			mine = true
+		}
 		resp = again
 	}
 	s.slowed(c, ts)
@@ -734,8 +805,11 @@ func (s *scanner) fail(ctx context.Context, c *client, bl *baseline, ts *targetS
 	if ctx.Err() != nil {
 		return
 	}
-	if bl.refuses(err) {
+	if bl.refuses(siblingKey(host), err) {
 		s.stats.Filtered.Add(1)
+		if ts.refused.Add(1)%canaryEvery == 0 {
+			s.checkAlive(ctx, c, ts)
+		}
 		return
 	}
 	s.stats.Errors.Add(1)
@@ -752,28 +826,26 @@ func (s *scanner) fail(ctx context.Context, c *client, bl *baseline, ts *targetS
 		return
 	}
 	if ts.failures.Add(1) >= breakerLimit {
-		s.healthCheck(ctx, c, ts)
+		s.checkAlive(ctx, c, ts)
 	}
 }
 
-// healthCheck runs after a streak of unexpected failures. If the target no
-// longer answers its own address either, the rest of the scan would only
-// collect errors, so it stops.
-func (s *scanner) healthCheck(ctx context.Context, c *client, ts *targetState) {
+// checkAlive runs after a streak of unexpected failures, and now and then
+// while hosts are being refused. If the target no longer accepts
+// connections, or no longer answers a host that did answer, the rest of
+// the scan would only collect errors or false "not found"s, so it stops.
+func (s *scanner) checkAlive(ctx context.Context, c *client, ts *targetState) {
 	if !ts.checking.TryLock() {
 		return
 	}
 	defer ts.checking.Unlock()
-	if ts.failures.Load() < breakerLimit {
-		return
-	}
 	pctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	conn, err := s.dial(pctx, c.t.Addr())
 	cancel()
 	if err == nil {
 		conn.Close()
-		if ts.defaultOK {
-			_, err = c.DoRetry(ctx, c.t.Host)
+		if canary := ts.canaryHost(); canary != "" {
+			_, err = c.DoRetry(ctx, canary)
 		}
 	}
 	if err == nil || ctx.Err() != nil {
@@ -823,12 +895,18 @@ func (s *scanner) confirm(ctx context.Context, c *client, bl *baseline, ts *targ
 // caller holds g.refresh.
 func (s *scanner) freshProbes(ctx context.Context, c *client, bl *baseline, ts *targetState, g *group) []*Fingerprint {
 	var fresh []*Fingerprint
-	for _, p := range s.probes(ctx, c, ts, bl, randomSiblings(confirmProbes, g.key)) {
+	var errs []error
+	for _, p := range s.probes(ctx, c, ts, bl, g.key, randomSiblings(confirmProbes, g.key)) {
 		if p.err == nil {
 			fresh = append(fresh, fingerprint(p.resp, maskSet(p.host, bl.bases)))
+		} else if ctx.Err() == nil {
+			errs = append(errs, p.err)
 		}
 	}
 	if len(fresh) == 0 {
+		if len(errs) > 0 {
+			bl.noteErrors(g, errs)
+		}
 		return nil
 	}
 	for _, t := range bl.add(g, fresh) {
@@ -884,10 +962,13 @@ func (s *scanner) report(c *client, bl *baseline, ts *targetState, cd candidate,
 		return
 	}
 	// Raw Location: vhosts that each redirect to themselves are distinct.
-	if !ts.admit(clusterKey{fp.Status, strings.ToLower(fp.RawLocation), fp.Hash}, cd.name) {
+	// Headers: so are vhosts that differ from the default page only there.
+	headers := fp.hNames + "\n" + fp.hValues + "\n" + fp.hCookies
+	if !ts.admit(clusterKey{fp.Status, strings.ToLower(fp.RawLocation), headers, fp.Hash}, cd.name) {
 		s.stats.Suppressed.Add(1)
 		return
 	}
+	ts.setCanary(cd.name)
 	s.emit(c, bl, ts, cd, key, fp)
 	if s.cfg.Discovery {
 		s.learn(bl, ts, cd.name, resp)
@@ -944,11 +1025,11 @@ type targetState struct {
 
 	total, done atomic.Int64
 	failures    atomic.Int64 // unexpected failures in a row
+	refused     atomic.Int64 // hosts refused the way unknown hosts are
 	giveUps     atomic.Int64 // hosts in a row given up on after 429/5xx
 	skipped     atomic.Int64 // hosts given up on after 429/5xx, in total
 	recovering  sync.Mutex   // one host recovers from throttling at a time
 	checking    sync.Mutex   // one health check at a time
-	defaultOK   bool         // the target answered its own address at the start
 
 	// special holds names that are not produced by the wordlist: the
 	// target itself, discovered names and -hosts. Read-only once the scan
@@ -958,9 +1039,12 @@ type targetState struct {
 	mu        sync.Mutex
 	clusters  map[clusterKey]*cluster
 	hits      map[string]bool
+	canary    string // a host that answered: the latest hit, else the target itself
 	extras    []candidate
 	extraSeen map[string]bool
-	steady    map[int]bool // 5xx statuses that are the server's normal answer
+	learned   int             // names queued from what hits gave away
+	twins     int             // environment twins queued
+	steady    map[string]bool // 5xx statuses that are a group's normal answer
 	notes     []string
 	slowedTo  float64
 	stopped   string
@@ -973,7 +1057,7 @@ func newTargetState(cancel context.CancelFunc) *targetState {
 		clusters:  map[clusterKey]*cluster{},
 		hits:      map[string]bool{},
 		extraSeen: map[string]bool{},
-		steady:    map[int]bool{},
+		steady:    map[string]bool{},
 	}
 }
 
@@ -989,15 +1073,18 @@ func (ts *targetState) appendSpecial(dst []candidate, name, source string) []can
 	return append(dst, candidate{name, source})
 }
 
-func (ts *targetState) isSteady(status int) bool {
+// isSteady reports whether status is known to be the steady answer for
+// names of the group with this key (keyDefault: for unknown names at
+// large, learned while the baseline was built).
+func (ts *targetState) isSteady(key string, status int) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	return ts.steady[status]
+	return ts.steady[key+" "+strconv.Itoa(status)]
 }
 
-func (ts *targetState) setSteady(status int) {
+func (ts *targetState) setSteady(key string, status int) {
 	ts.mu.Lock()
-	ts.steady[status] = true
+	ts.steady[key+" "+strconv.Itoa(status)] = true
 	ts.mu.Unlock()
 }
 
@@ -1043,11 +1130,31 @@ func (ts *targetState) addExtra(name, source string) {
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.hits[name] || ts.extraSeen[name] || len(ts.extraSeen) >= maxExtras {
+	if ts.hits[name] || ts.extraSeen[name] {
 		return
 	}
+	count, limit := &ts.learned, maxExtras
+	if source == "permutation" {
+		count, limit = &ts.twins, maxTwins
+	}
+	if *count >= limit {
+		return
+	}
+	*count++
 	ts.extraSeen[name] = true
 	ts.extras = append(ts.extras, candidate{name, source})
+}
+
+func (ts *targetState) setCanary(host string) {
+	ts.mu.Lock()
+	ts.canary = host
+	ts.mu.Unlock()
+}
+
+func (ts *targetState) canaryHost() string {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.canary
 }
 
 func (ts *targetState) takeExtras() []candidate {
@@ -1063,6 +1170,7 @@ func (ts *targetState) takeExtras() []candidate {
 type clusterKey struct {
 	status   int
 	location string
+	headers  string
 	hash     uint64
 }
 

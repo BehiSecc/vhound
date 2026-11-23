@@ -127,12 +127,12 @@ func isSuffixTemplate(w string) bool {
 // Len returns the number of entries.
 func (l *List) Len() int { return len(l.entries) }
 
-// Hosts yields the hostnames to try for the given base domains, which must
-// be distinct. With domains, each domain comes first, then "dev" becomes
+// Hosts yields the hostnames to try for the given base domains, each name
+// once. With domains, each domain comes first, then "dev" becomes
 // "dev.example.com" and "%s" is replaced by the domain. Without domains,
 // words are used as-is and %s entries are dropped. IPs, "localhost" and
-// words that already are names under a domain are kept verbatim. Invalid
-// hostnames are skipped.
+// words that already are names under one of the domains are kept verbatim.
+// Invalid hostnames are skipped.
 func (l *List) Hosts(domains []string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		if len(domains) == 0 {
@@ -143,8 +143,34 @@ func (l *List) Hosts(domains []string) iter.Seq[string] {
 			}
 			return
 		}
+		// A domain listed below another one (dev.example.com next to
+		// example.com) can be reached from both: "a.dev" under the outer
+		// is "a" under the inner. Only names in such overlaps have to be
+		// remembered; with unrelated domains nothing is.
+		var inner []string
+		for _, d := range domains {
+			if slices.ContainsFunc(domains, func(o string) bool { return strings.HasSuffix(d, "."+o) }) {
+				inner = append(inner, d)
+			}
+		}
+		var seen map[string]bool
+		if len(inner) > 0 {
+			seen = map[string]bool{}
+		}
+		emit := func(h string) bool {
+			if !ValidHost(h) {
+				return true
+			}
+			if seen != nil && under(h, inner) {
+				if seen[h] {
+					return true
+				}
+				seen[h] = true
+			}
+			return yield(h)
+		}
 		for i, d := range domains {
-			if ValidHost(d) && !yield(d) {
+			if !emit(d) {
 				return
 			}
 			// Words that are full names under d are used as-is; remember
@@ -171,18 +197,30 @@ func (l *List) Hosts(domains []string) iter.Seq[string] {
 					h = strings.Trim(strings.ReplaceAll(e.text, "%s", d), ".")
 				case strings.HasSuffix(e.text, suffix):
 					h = e.text
+				case strings.Contains(e.text, ".") && under(e.text, domains):
+					continue // a full name of another listed domain: used as-is there
 				default:
 					h = e.text + suffix
 					if asIs[h] {
 						continue
 					}
 				}
-				if h != d && ValidHost(h) && !yield(h) {
+				if h != d && !emit(h) {
 					return
 				}
 			}
 		}
 	}
+}
+
+// under reports whether name is one of the domains or below one.
+func under(name string, domains []string) bool {
+	for _, d := range domains {
+		if name == d || strings.HasSuffix(name, "."+d) {
+			return true
+		}
+	}
+	return false
 }
 
 // Expand returns everything Hosts yields for a small list of words.

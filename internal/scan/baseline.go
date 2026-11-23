@@ -151,6 +151,10 @@ type group struct {
 	errs      []error
 	templates []*template
 	known     map[string]bool // template keys seen so far
+	// refusal is how the target fails for this group's names when it does
+	// not answer them over HTTP at all: "reject" (closed, reset, TLS
+	// alert) or "timeout". Empty when the group gets HTTP answers.
+	refusal string
 }
 
 func (g *group) matches(c *Fingerprint) bool {
@@ -198,13 +202,10 @@ type baseline struct {
 	globals []*group
 	byKey   map[string]*group
 	bases   []string
-	// refusal holds the kinds of error ("reject", "timeout") the target
-	// answers unknown hostnames with, when it does not answer over HTTP.
-	refusal map[string]error
 }
 
 func newBaseline(bases []string) *baseline {
-	return &baseline{byKey: map[string]*group{}, bases: bases, refusal: map[string]error{}}
+	return &baseline{byKey: map[string]*group{}, bases: bases}
 }
 
 // prints fingerprints r as a request for host: once with the host masked
@@ -232,6 +233,7 @@ func (b *baseline) addGroup(name, key string, global bool, ps []probe) *group {
 	for _, t := range g.templates {
 		g.known[templateKey(t.probes[0])] = true
 	}
+	g.refusal = refusalKind(g)
 	b.mu.Lock()
 	b.byKey[key] = g
 	if global {
@@ -259,6 +261,11 @@ func (b *baseline) groupFor(key string) *group {
 func (b *baseline) globalFor(key string) *group {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return b.closestGlobal(key)
+}
+
+// closestGlobal is globalFor for callers that hold b.mu.
+func (b *baseline) closestGlobal(key string) *group {
 	var best *group
 	for _, g := range b.globals {
 		if g.key == keyDefault || g.key == keyBare {
@@ -361,18 +368,24 @@ func (b *baseline) matchGlobal(fps ...*Fingerprint) bool {
 	return false
 }
 
-// hasStatus reports whether unknown hostnames are known to get this status.
+// hasStatus reports whether unknown hostnames in general are known to get
+// this status.
 func (b *baseline) hasStatus(status int) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for _, g := range b.globals {
-		for _, t := range g.templates {
-			if t.status == status {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(b.globals, func(g *group) bool { return g.hasStatus(status) })
+}
+
+// knows reports whether unknown hostnames like those of key are known to
+// get this status: in general, or under one of its parents.
+func (b *baseline) knows(key string, status int) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.ContainsFunc(b.applicable(key), func(g *group) bool { return g.hasStatus(status) })
+}
+
+func (g *group) hasStatus(status int) bool {
+	return slices.ContainsFunc(g.templates, func(t *template) bool { return t.status == status })
 }
 
 // closest describes how c relates to the nearest baseline page: the
@@ -406,47 +419,68 @@ func (b *baseline) summaries() []string {
 	return out
 }
 
-// learnRefusals records how the target fails for unknown hostnames when it
-// does not answer them at all. A group that was only ever rejected (reset,
-// TLS alert, empty reply) is enough; timeouts must be unanimous, because
-// one slow group is more likely a network hiccup.
-func (b *baseline) learnRefusals() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	timeouts, groups := 0, 0
-	var timeoutErr error
-	for _, g := range b.globals {
-		if g.key == keyDefault {
-			continue
-		}
-		groups++
-		if len(g.fps) > 0 || len(g.errs) == 0 {
-			continue
-		}
-		kind := errKind(g.errs[0])
-		for _, err := range g.errs[1:] {
-			if errKind(err) != kind {
-				kind = ""
-			}
-		}
-		switch kind {
-		case "reject":
-			b.refusal[kind] = g.errs[0]
-		case "timeout":
-			timeouts++
-			timeoutErr = g.errs[0]
+// refusalKind returns how the target refuses g's names, when every probe
+// of g failed the same way and none got an HTTP answer.
+func refusalKind(g *group) string {
+	if len(g.fps) > 0 || len(g.errs) == 0 {
+		return ""
+	}
+	kind := errKind(g.errs[0])
+	for _, err := range g.errs[1:] {
+		if errKind(err) != kind {
+			return ""
 		}
 	}
-	if groups > 0 && timeouts == groups {
-		b.refusal["timeout"] = timeoutErr
+	if kind != "reject" && kind != "timeout" {
+		return ""
 	}
+	return kind
 }
 
-// refuses reports whether err is how this target answers unknown hosts.
-func (b *baseline) refuses(err error) bool {
+// noteErrors records that the probes for g failed with these errors, so
+// that names of g failing the same way count as not found.
+func (b *baseline) noteErrors(g *group, errs []error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g.errs = append(g.errs, errs...)
+	g.refusal = refusalKind(g)
+}
+
+// refusals describes the global groups whose names the target refuses,
+// for display: kind -> an example error.
+func (b *baseline) refusals() map[string]error {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.refusal[errKind(err)] != nil
+	out := map[string]error{}
+	for _, g := range b.globals {
+		if g.key != keyDefault && g.refusal != "" && out[g.refusal] == nil {
+			out[g.refusal] = g.errs[0]
+		}
+	}
+	return out
+}
+
+// refuses reports whether err is how this target answers unknown names
+// like those of key. The verdict comes from the names closest to key: its
+// own siblings when they were probed, else the nearest global group. A
+// name under a domain the server answers over HTTP is therefore not
+// "refused" just because unrelated names are.
+func (b *baseline) refuses(key string, err error) bool {
+	kind := errKind(err)
+	if kind != "reject" && kind != "timeout" {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	g := b.byKey[key]
+	if g == nil || len(g.fps) == 0 && g.refusal == "" {
+		if key == keyIP {
+			g = b.byKey[keyDefault]
+		} else {
+			g = b.closestGlobal(key)
+		}
+	}
+	return g != nil && g.refusal == kind
 }
 
 // errKind classifies a request failure: "dial" (no TCP connection),

@@ -448,3 +448,195 @@ func TestScanPinsHostnameTargets(t *testing.T) {
 		t.Errorf("pinned to %q, want 127.0.0.1", ip)
 	}
 }
+
+// With no domain from redirects or certificates, an internal name linked
+// from the default page gives the domain away.
+func TestScanInfersDomainFromPageLinks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hostOnly(r) {
+		case "portal.corp.test":
+			fmt.Fprint(w, "<title>Portal</title> employee portal")
+		case "dev.corp.test":
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+		default:
+			fmt.Fprint(w, `<title>It works</title> <a href="http://portal.corp.test/">portal</a> <script src="https://cdn.jsdelivr.net/x.js"></script>`)
+		}
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: []string{"dev", "www"}, Discovery: true}, serverTarget(t, srv.URL))
+	if len(c.infos) != 1 || !slices.Equal(c.infos[0].Domains, []string{"corp.test"}) {
+		t.Fatalf("domains %+v", c.infos)
+	}
+	if got, want := c.hosts(), []string{"dev.corp.test", "portal.corp.test"}; !slices.Equal(got, want) {
+		t.Fatalf("hits %v, want %v", got, want)
+	}
+	for _, f := range c.infos[0].Found {
+		if strings.Contains(f.Name, "jsdelivr") {
+			t.Errorf("third-party link kept as a candidate: %v", f)
+		}
+	}
+}
+
+// A wildcard whose backend is down answers 502 for every name below it,
+// on an otherwise healthy server. That is one finding, not throttling.
+func TestScanWildcardSubtreeAnswering502(t *testing.T) {
+	fastBackoff(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(hostOnly(r), ".dev.corp.test") {
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, "<title>502 Bad Gateway</title>")
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	defer srv.Close()
+
+	words := numbered("w", 100)
+	for i := range 60 {
+		words = append(words, fmt.Sprintf("s%d.dev", i))
+	}
+	c := run(t, Config{Words: append(words, numbered("z", 100)...), Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if got := c.hosts(); !slices.Equal(got, []string{"*.dev.corp.test"}) || c.hits[0].Status != 502 {
+		t.Fatalf("hits %+v, want the wildcard with status 502 (errors %v)", c.hits, c.errs)
+	}
+	if len(c.errs) != 0 || len(c.notes) != 0 {
+		t.Errorf("a healthy server was treated as throttling: errors %v, notes %v", c.errs, c.notes)
+	}
+}
+
+// drop closes the connection without an answer, like nginx "return 444".
+func drop(w http.ResponseWriter) {
+	if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+		conn.Close()
+	}
+}
+
+// The server refuses unrelated names but answers names under the domain.
+// When it then starts refusing everything, that is a block, not a long
+// run of unknown hosts.
+func TestScanRefusalOfOtherNamesDoesNotHideABlock(t *testing.T) {
+	var n atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := hostOnly(r)
+		if n.Add(1) > 100 || !(strings.HasSuffix(h, ".corp.test") || net.ParseIP(h) != nil) {
+			drop(w)
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: numbered("w", 2000), Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if !hasNote(c.notes, "stopped after") {
+		t.Errorf("the block went unnoticed: notes %v, %d errors", c.notes, len(c.errs))
+	}
+	if n.Load() > 700 {
+		t.Errorf("%d requests sent after the target started refusing everything", n.Load())
+	}
+}
+
+// Every unknown name is refused, so a block cannot be told from unknown
+// names by the refusals alone: a host that did answer is checked now and
+// then.
+func TestScanChecksAKnownHostWhileNamesAreRefused(t *testing.T) {
+	var n atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := hostOnly(r)
+		switch {
+		case n.Add(1) > 300:
+			drop(w)
+		case h == "dev.corp.test":
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+		case net.ParseIP(h) != nil:
+			fmt.Fprint(w, "default page")
+		default:
+			drop(w)
+		}
+	}))
+	defer srv.Close()
+
+	words := append([]string{"dev"}, numbered("w", 3000)...)
+	c := run(t, Config{Words: words, Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.corp.test"}) {
+		t.Fatalf("hits %v", got)
+	}
+	if !hasNote(c.notes, "stopped after") {
+		t.Errorf("the block went unnoticed: notes %v", c.notes)
+	}
+	if n.Load() > 1200 {
+		t.Errorf("%d requests sent; the scan should have stopped soon after request 300", n.Load())
+	}
+}
+
+// Guessed twins of many discovered names must not use up the room for
+// names that hits give away.
+func TestScanTwinsDoNotCrowdOutLearnedNames(t *testing.T) {
+	sans := []string{"corp.test"}
+	for i := range 40 {
+		sans = append(sans, fmt.Sprintf("svc%d.corp.test", i))
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch hostOnly(r) {
+		case "portal.corp.test":
+			fmt.Fprint(w, `<title>Portal</title> <a href="https://git.corp.test/">code</a>`)
+		case "git.corp.test":
+			fmt.Fprint(w, "<title>Git</title> repositories")
+		default:
+			fmt.Fprint(w, "default page")
+		}
+	}))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{testCert(t, sans...)}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	c := run(t, Config{Words: []string{"portal"}, Discovery: true, Options: Options{SNI: SNINone}}, serverTarget(t, srv.URL))
+	if got, want := c.hosts(), []string{"git.corp.test", "portal.corp.test"}; !slices.Equal(got, want) {
+		t.Fatalf("hits %v, want %v", got, want)
+	}
+}
+
+// Vhosts that share the default body but each set their own cookie are
+// separate findings, not one repeated page.
+func TestScanHeaderOnlyVhostsAreNotClustered(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if label, _, _ := strings.Cut(hostOnly(r), "."); strings.HasPrefix(label, "app") {
+			w.Header().Set("Set-Cookie", strings.ToUpper(label)+"SESSID=1; Path=/")
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "<title>403 Forbidden</title> forbidden")
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: append(numbered("app", 8), "www"), Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if len(c.hits) != 8 || len(c.notes) != 0 {
+		t.Errorf("%d hits, notes %v; want 8 hits and no notes", len(c.hits), c.notes)
+	}
+}
+
+// One 5xx answer while the baseline is built is waited out; it must not
+// slow down the whole scan.
+func TestScanStray5xxDuringSetup(t *testing.T) {
+	fastBackoff(t)
+	var n atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) == 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if hostOnly(r) == "dev.corp.test" {
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: append(numbered("w", 50), "dev"), Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.corp.test"}) {
+		t.Fatalf("hits %v", got)
+	}
+	if len(c.notes) != 0 || hasNote(c.infos[0].Baselines, "503") {
+		t.Errorf("a stray 503 changed the scan: notes %v, baselines %v", c.notes, c.infos[0].Baselines)
+	}
+}

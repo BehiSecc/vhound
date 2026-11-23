@@ -71,9 +71,9 @@ On HTTPS, each request carries the candidate as SNI, so vhosts that are routed b
 
 ### When the target pushes back
 
-- **Rate limits.** A 429, 502, 503 or 504 answer is waited out (`Retry-After` is honoured) and the host is asked again, so no host is skipped because of it. If the answers keep coming, vhound halves its request rate for that target until they stop, and says so. `-rate` sets a ceiling from the start.
-- **Not rate limits.** If unknown hosts always get a 503 (a proxy with no backend for them), that is the baseline. If one host keeps answering 502 while its siblings are fine, that host is reported.
-- **Blocked or down.** After three hosts in a row that stay throttled, or 30 failed requests in a row with the target no longer answering its own address, the scan of that target stops and says how far it got.
+- **Rate limits.** A 429, 502, 503 or 504 answer is waited out (`Retry-After` is honoured) and the host is asked again, so no host is skipped because of it. If several such answers come close together, vhound halves its request rate for that target until they stop, and says so. `-rate` sets a ceiling from the start.
+- **Not rate limits.** If unknown hosts always get a 503 (a proxy with no backend for them), that is the baseline. If one host, or a whole wildcard subtree, keeps answering 502 while an unrelated name keeps answering normally, that host or `*.subtree` is reported.
+- **Blocked or down.** The scan of a target stops, and says how far it got, when three hosts in a row stay throttled through every retry, or when a host that did answer (the latest hit, or the target's own address) no longer does. That check runs after 30 failed requests in a row and every 200 hosts the server refuses.
 - **Proxy.** With `-x`, DNS lookups are skipped so nothing about the target reaches the local resolver.
 - **Third parties.** Identity providers and CDNs, such as `login.microsoftonline.com`, never become base domains or candidates.
 
