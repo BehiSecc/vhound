@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,9 +21,12 @@ import (
 const (
 	probesPerGroup  = 3
 	parallelTargets = 4
+	parallelPings   = 128
 	// maxRepeat is how many hits may share one response before the rest
 	// are treated as another catch-all and suppressed.
 	maxRepeat = 5
+	// maxRetryAfter caps how long a 429/5xx retry waits.
+	maxRetryAfter = 10 * time.Second
 )
 
 // Options control how requests are made.
@@ -112,10 +116,11 @@ func Run(ctx context.Context, cfg Config, targets []target.Target, hooks Hooks, 
 	defer g.stop()
 	s := &scanner{cfg: cfg, dial: dial, gate: g, hooks: hooks, stats: stats}
 
+	alive := s.pingAll(ctx, targets)
 	sem := make(chan struct{}, parallelTargets)
 	var wg sync.WaitGroup
 loop:
-	for _, t := range targets {
+	for _, t := range alive {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -132,6 +137,46 @@ loop:
 	return nil
 }
 
+// pingAll checks TCP reachability of every target in parallel, reports the
+// dead ones and returns the live ones in their original order.
+func (s *scanner) pingAll(ctx context.Context, targets []target.Target) []target.Target {
+	ok := make([]bool, len(targets))
+	sem := make(chan struct{}, parallelPings)
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return nil
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			pctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+			defer cancel()
+			conn, err := s.dial(pctx, t.Addr())
+			if err == nil {
+				conn.Close()
+				ok[i] = true
+				return
+			}
+			if ctx.Err() == nil && s.hooks.Target != nil {
+				s.hooks.Target(TargetInfo{Target: t, Err: fmt.Errorf("unreachable: %w", err)})
+			}
+		}()
+	}
+	wg.Wait()
+	var out []target.Target
+	for i, t := range targets {
+		if ok[i] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 type candidate struct {
 	name   string
 	source string
@@ -139,19 +184,24 @@ type candidate struct {
 
 func (s *scanner) scanTarget(ctx context.Context, t target.Target) {
 	c := newClient(t, &s.cfg.Options, s.dial, s.gate, &s.stats.Requests)
-	defer c.close()
-	info := TargetInfo{Target: t}
-
-	if err := c.ping(ctx); err != nil {
-		if ctx.Err() == nil && s.hooks.Target != nil {
-			info.Err = fmt.Errorf("unreachable: %w", err)
-			s.hooks.Target(info)
-		}
-		return
-	}
+	defer func() { c.close() }()
+	var notes []string
 
 	// What the server returns for its own address, and names it gives away.
 	defProbes := s.probe(ctx, c, []string{t.Host, t.Host})
+	if alt := otherScheme(t, defProbes); alt != "" {
+		if t.Explicit {
+			notes = append(notes, fmt.Sprintf("the port seems to speak %s; try %s://%s", alt, alt, t.Addr()))
+		} else {
+			c.close()
+			t.Scheme = alt
+			c = newClient(t, &s.cfg.Options, s.dial, s.gate, &s.stats.Requests)
+			defProbes = s.probe(ctx, c, []string{t.Host, t.Host})
+			notes = append(notes, "the port speaks "+alt+"; scanning it as "+alt)
+		}
+	}
+	info := TargetInfo{Target: t, Notes: notes}
+
 	var found []Found
 	if s.cfg.Discovery {
 		found = s.discover(ctx, c, t, defProbes)
@@ -167,16 +217,16 @@ func (s *scanner) scanTarget(ctx context.Context, t target.Target) {
 		info.AutoDomains = len(domains) > 0
 	}
 
-	groups := []*group{newGroup("default", defProbes)}
+	groups := []*group{newGroup("default", defProbes, domains)}
 	for _, d := range domains {
 		ps := s.probe(ctx, c, randomHosts(probesPerGroup, "."+d))
-		groups = append(groups, newGroup("*."+d, ps))
+		groups = append(groups, newGroup("*."+d, ps, domains))
 		if s.cfg.Discovery {
 			found = appendFound(found, redirectsFound(ps, t)...)
 		}
 	}
 	unknown := s.probe(ctx, c, randomHosts(probesPerGroup, ".com"))
-	groups = append(groups, newGroup("unknown", unknown))
+	groups = append(groups, newGroup("unknown", unknown, domains))
 	if s.cfg.Discovery {
 		found = appendFound(found, redirectsFound(unknown, t)...)
 	}
@@ -184,7 +234,7 @@ func (s *scanner) scanTarget(ctx context.Context, t target.Target) {
 	cands := s.candidates(t, found, domains)
 	for _, cd := range cands {
 		if wordlist.IsBare(cd.name) {
-			groups = append(groups, newGroup("bare", s.probe(ctx, c, randomHosts(probesPerGroup, ""))))
+			groups = append(groups, newGroup("bare", s.probe(ctx, c, randomHosts(probesPerGroup, "")), domains))
 			break
 		}
 	}
@@ -192,7 +242,7 @@ func (s *scanner) scanTarget(ctx context.Context, t target.Target) {
 		return
 	}
 
-	bl := newBaseline(groups)
+	bl := newBaseline(groups, domains)
 	info.Domains, info.Found, info.Candidates = domains, found, len(cands)
 	for _, g := range groups {
 		info.Baselines = append(info.Baselines, g.name+": "+g.summary())
@@ -201,14 +251,14 @@ func (s *scanner) scanTarget(ctx context.Context, t target.Target) {
 		info.Notes = append(info.Notes, "no base domain found: words are tried as bare hostnames (set -d)")
 	}
 	if bl.rejectErr != nil {
-		info.Notes = append(info.Notes, "unknown hostnames fail ("+shortErr(bl.rejectErr)+"); hosts that fail count as not found")
+		info.Notes = append(info.Notes, "unknown hostnames are refused ("+shortErr(bl.rejectErr)+"); hosts refused the same way count as not found")
 	}
 	if s.hooks.Target != nil {
 		s.hooks.Target(info)
 	}
 
 	s.stats.Queued.Add(int64(len(cands)))
-	ts := &targetState{clusters: map[uint64]*cluster{}}
+	ts := &targetState{clusters: map[clusterKey]*cluster{}}
 	jobs := make(chan candidate)
 	var wg sync.WaitGroup
 	for range min(max(s.cfg.Concurrency, 1), max(len(cands), 1)) {
@@ -237,6 +287,30 @@ feed:
 	}
 }
 
+// otherScheme returns "https" or "http" when the default probes show the
+// port speaks the other protocol, or "" otherwise.
+func otherScheme(t target.Target, ps []probe) string {
+	for _, p := range ps {
+		switch {
+		case t.Scheme == "http" && p.resp != nil && p.resp.Status == http.StatusBadRequest:
+			body := strings.ToLower(string(p.resp.Body))
+			if strings.Contains(body, "plain http request was sent to https port") ||
+				strings.Contains(body, "speaking plain http to an ssl-enabled server") ||
+				strings.Contains(body, "client sent an http request to an https server") ||
+				strings.Contains(body, "this combination of host and port requires tls") {
+				return "https"
+			}
+		case t.Scheme == "https" && p.err != nil:
+			msg := p.err.Error()
+			if strings.Contains(msg, "server gave HTTP response to HTTPS client") ||
+				strings.Contains(msg, "first record does not look like a TLS handshake") {
+				return "http"
+			}
+		}
+	}
+	return ""
+}
+
 // probe requests each host once, in parallel.
 func (s *scanner) probe(ctx context.Context, c *client, hosts []string) []probe {
 	out := make([]probe, len(hosts))
@@ -245,13 +319,8 @@ func (s *scanner) probe(ctx context.Context, c *client, hosts []string) []probe 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out[i].host = h
 			resp, err := c.Do(ctx, h)
-			if err != nil {
-				out[i].err = err
-				return
-			}
-			out[i].fp = fingerprint(resp, h)
+			out[i] = probe{host: h, resp: resp, err: err}
 		}()
 	}
 	wg.Wait()
@@ -277,7 +346,8 @@ func (s *scanner) discover(ctx context.Context, c *client, t target.Target, def 
 			}
 		}
 	}
-	if t.IsIP() {
+	// Reverse DNS would go to the local resolver and bypass the proxy.
+	if t.IsIP() && s.cfg.Proxy == nil {
 		for _, n := range lookupPTR(ctx, t.Host) {
 			found = appendFound(found, Found{Name: n, Source: "ptr"})
 		}
@@ -297,10 +367,10 @@ func (s *scanner) discover(ctx context.Context, c *client, t target.Target, def 
 func redirectsFound(ps []probe, t target.Target) []Found {
 	var out []Found
 	for _, p := range ps {
-		if p.fp == nil || p.fp.RawLocation == "" {
+		if p.resp == nil {
 			continue
 		}
-		h := strings.ToLower(locationHost(p.fp.RawLocation))
+		h := strings.ToLower(locationHost(p.resp.Header.Get("Location")))
 		if h != "" && h != p.host && h != t.Host {
 			out = append(out, Found{Name: h, Source: "redirect"})
 		}
@@ -308,11 +378,12 @@ func redirectsFound(ps []probe, t target.Target) []Found {
 	return out
 }
 
-// appendFound adds cleaned, previously unseen names.
+// appendFound adds cleaned, previously unseen names that belong to the
+// target rather than to a third party.
 func appendFound(dst []Found, fs ...Found) []Found {
 	for _, f := range fs {
 		f.Name = cleanName(f.Name)
-		if f.Name == "" {
+		if f.Name == "" || external(f.Name) {
 			continue
 		}
 		dup := false
@@ -352,13 +423,47 @@ func (s *scanner) candidates(t target.Target, found []Found, domains []string) [
 	return out
 }
 
+// transient reports statuses that say "try later" rather than anything
+// about the vhost.
+func transient(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}
+
+// retryDelay honors Retry-After (seconds) within [1s, maxRetryAfter].
+func retryDelay(r *Response) time.Duration {
+	d := time.Second
+	if n, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("Retry-After"))); err == nil && n > 0 {
+		d = time.Duration(n) * time.Second
+	}
+	return min(d, maxRetryAfter)
+}
+
 func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *targetState, cd candidate) {
 	resp, err := c.Do(ctx, cd.name)
+	if err == nil && transient(resp.Status) && !bl.hasStatus(resp.Status) {
+		// Rate limited or overloaded: back off once before judging.
+		timer := time.NewTimer(retryDelay(resp))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+		resp, err = c.Do(ctx, cd.name)
+		if err == nil && transient(resp.Status) && !bl.hasStatus(resp.Status) {
+			ts.throttled.Add(1)
+			err = &StatusError{Status: resp.Status}
+		}
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return
 		}
-		if bl.rejectErr != nil {
+		if bl.rejectErr != nil && isRejection(err) {
 			s.stats.Filtered.Add(1)
 			return
 		}
@@ -368,17 +473,24 @@ func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *target
 		}
 		return
 	}
-	fp := fingerprint(resp, cd.name)
+
+	fp := fingerprint(resp, maskSet(cd.name, bl.bases))
 	if s.cfg.FilterCodes[fp.Status] || s.cfg.FilterSizes[fp.Length] {
 		s.stats.Filtered.Add(1)
 		return
 	}
 	matched, sim := bl.match(fp)
+	if !matched && strings.Contains(cd.name, ".") {
+		// The page may mention the candidate's name on its own (a link to
+		// www.example.com on www.example.com); compare without masking it.
+		matched, _ = bl.match(fingerprint(resp, maskSet("", bl.bases)))
+	}
 	if matched {
 		s.stats.Filtered.Add(1)
 		return
 	}
-	if !ts.admit(fp.Hash, cd.name) {
+	// Raw Location: vhosts that each redirect to themselves are distinct.
+	if !ts.admit(clusterKey{fp.Status, strings.ToLower(fp.RawLocation), fp.Hash}, cd.name) {
 		s.stats.Suppressed.Add(1)
 		return
 	}
@@ -401,11 +513,25 @@ func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *target
 	}
 }
 
+// StatusError is a 429/5xx response that persisted after a retry.
+type StatusError struct{ Status int }
+
+func (e *StatusError) Error() string { return fmt.Sprintf("HTTP %d after a retry", e.Status) }
+
 // targetState groups hits by response so a second catch-all (one the
 // random probes did not trigger) cannot flood the output.
 type targetState struct {
-	mu       sync.Mutex
-	clusters map[uint64]*cluster
+	mu        sync.Mutex
+	clusters  map[clusterKey]*cluster
+	throttled atomic.Int64
+}
+
+// clusterKey identifies "the same response": real vhosts that share a
+// stock body (nginx's 301 page) but redirect to different places differ.
+type clusterKey struct {
+	status   int
+	location string
+	hash     uint64
 }
 
 type cluster struct {
@@ -413,13 +539,13 @@ type cluster struct {
 	n     int
 }
 
-func (ts *targetState) admit(h uint64, host string) bool {
+func (ts *targetState) admit(k clusterKey, host string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	cl := ts.clusters[h]
+	cl := ts.clusters[k]
 	if cl == nil {
 		cl = &cluster{first: host}
-		ts.clusters[h] = cl
+		ts.clusters[k] = cl
 	}
 	cl.n++
 	return cl.n <= maxRepeat
@@ -433,6 +559,9 @@ func (ts *targetState) notes() []string {
 		if cl.n > maxRepeat {
 			out = append(out, fmt.Sprintf("hid %d more hosts returning the same page as %s (likely a wildcard)", cl.n-maxRepeat, cl.first))
 		}
+	}
+	if n := ts.throttled.Load(); n > 0 {
+		out = append(out, fmt.Sprintf("%d hosts still got 429/5xx after a retry and were skipped; results may be incomplete (try -rate)", n))
 	}
 	return out
 }

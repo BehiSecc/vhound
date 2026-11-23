@@ -1,9 +1,11 @@
 package scan
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"net"
 	"strings"
 )
 
@@ -13,7 +15,8 @@ const (
 	minCoverage = 0.9
 	// extraFactor and extraShare bound how much content a page may have
 	// beyond the stable part: up to 1.5x what varied between probes plus 2%
-	// of the template, plus a few shingles for one stray token.
+	// of the template, plus up to extraFixed shingles (one stray token) on
+	// templates large enough that one token is noise.
 	extraFactor = 1.5
 	extraShare  = 0.02
 	extraFixed  = 3
@@ -22,7 +25,7 @@ const (
 // probe is one baseline request.
 type probe struct {
 	host string
-	fp   *Fingerprint
+	resp *Response
 	err  error
 }
 
@@ -30,7 +33,9 @@ type probe struct {
 // every probe shared plus how much varied between them.
 type template struct {
 	status    int
-	location  string
+	locPath   string // Location without query
+	location  string // full Location of the first probe
+	locExact  bool   // every probe had the same full Location
 	title     string
 	sameTitle bool
 	core      []uint64 // shingles present in every probe, sorted
@@ -40,7 +45,7 @@ type template struct {
 }
 
 func (t *template) match(c *Fingerprint) bool {
-	if c.Status != t.status || c.Location != t.location {
+	if c.Status != t.status || c.LocPath != t.locPath || t.locExact && c.Location != t.location {
 		return false
 	}
 	if t.hashes[c.Hash] {
@@ -55,7 +60,8 @@ func (t *template) match(c *Fingerprint) bool {
 		coverage = float64(inter) / float64(len(t.core))
 	}
 	extra := len(c.shingles) - inter
-	allowed := extraFactor*float64(t.maxVar) + extraShare*float64(len(t.core)) + extraFixed
+	fixed := math.Min(extraFixed, float64(len(t.core))/10)
+	allowed := extraFactor*float64(t.maxVar) + extraShare*float64(len(t.core)) + fixed
 	return coverage >= minCoverage && float64(extra) <= allowed
 }
 
@@ -67,7 +73,9 @@ type group struct {
 	errs      []error
 }
 
-func newGroup(name string, ps []probe) *group {
+// newGroup fingerprints probes with the target's base domains masked and
+// builds one template per status and redirect path.
+func newGroup(name string, ps []probe, bases []string) *group {
 	g := &group{name: name}
 	byKey := map[string]*template{}
 	for _, p := range ps {
@@ -75,17 +83,22 @@ func newGroup(name string, ps []probe) *group {
 			g.errs = append(g.errs, p.err)
 			continue
 		}
-		key := fmt.Sprintf("%d %s", p.fp.Status, p.fp.Location)
+		fp := fingerprint(p.resp, maskSet(p.host, bases))
+		key := fmt.Sprintf("%d %s", fp.Status, fp.LocPath)
 		t := byKey[key]
 		if t == nil {
-			t = &template{status: p.fp.Status, location: p.fp.Location, title: p.fp.Title, sameTitle: true, hashes: map[uint64]bool{}}
+			t = &template{status: fp.Status, locPath: fp.LocPath, location: fp.Location, locExact: true,
+				title: fp.Title, sameTitle: true, hashes: map[uint64]bool{}}
 			byKey[key] = t
 			g.templates = append(g.templates, t)
 		}
-		t.probes = append(t.probes, p.fp)
-		t.hashes[p.fp.Hash] = true
-		if p.fp.Title != t.title {
+		t.probes = append(t.probes, fp)
+		t.hashes[fp.Hash] = true
+		if fp.Title != t.title {
 			t.sameTitle = false
+		}
+		if fp.Location != t.location {
+			t.locExact = false
 		}
 	}
 	for _, t := range g.templates {
@@ -126,7 +139,7 @@ func (g *group) summary() string {
 		} else {
 			s += " " + FormatSize(p.Length)
 		}
-		if len(t.probes) > 1 && t.maxVar > 0 {
+		if len(t.probes) > 1 && (t.maxVar > 0 || !t.locExact) {
 			s += " (dynamic)"
 		}
 		parts = append(parts, s)
@@ -137,20 +150,53 @@ func (g *group) summary() string {
 // baseline is every group collected for one target.
 type baseline struct {
 	groups []*group
-	// rejectErr is set when random hostnames fail outright (for example a
-	// TLS alert for unknown SNI); candidates that fail are then not-found.
+	bases  []string
+	// rejectErr is set when the server actively refuses random hostnames
+	// (for example a TLS alert for unknown SNI); candidates that fail are
+	// then not-found rather than errors.
 	rejectErr error
 }
 
-func newBaseline(groups []*group) *baseline {
-	b := &baseline{groups: groups}
+func newBaseline(groups []*group, bases []string) *baseline {
+	b := &baseline{groups: groups, bases: bases}
 	for _, g := range groups {
-		if g.name != "default" && len(g.templates) == 0 && len(g.errs) > 0 {
+		if g.name == "default" || len(g.templates) > 0 || len(g.errs) == 0 {
+			continue
+		}
+		rejected := true
+		for _, err := range g.errs {
+			rejected = rejected && isRejection(err)
+		}
+		if rejected {
 			b.rejectErr = g.errs[0]
 			break
 		}
 	}
 	return b
+}
+
+// isRejection reports whether err is the server refusing the request, as
+// opposed to a timeout or a failure to connect at all.
+func isRejection(err error) bool {
+	var de *DialError
+	var se *StatusError
+	if errors.As(err, &de) || errors.As(err, &se) {
+		return false
+	}
+	var ne net.Error
+	return !(errors.As(err, &ne) && ne.Timeout())
+}
+
+// hasStatus reports whether any baseline page had this status.
+func (b *baseline) hasStatus(status int) bool {
+	for _, g := range b.groups {
+		for _, t := range g.templates {
+			if t.status == status {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // match reports whether c looks like a baseline page. It also returns the

@@ -13,9 +13,10 @@ import (
 
 // Target is one server endpoint to scan.
 type Target struct {
-	Scheme string // "http" or "https"
-	Host   string // IP or hostname to connect to
-	Port   int
+	Scheme   string // "http" or "https"
+	Host     string // IP or hostname to connect to
+	Port     int
+	Explicit bool // scheme was given by the user, not guessed from the port
 }
 
 // Addr returns host:port for dialing.
@@ -95,6 +96,15 @@ func Parse(spec string, ports []int) ([]Target, error) {
 			return nil, fmt.Errorf("invalid target %q: missing host", spec)
 		}
 		hostPart = u.Host
+	} else if before, _, ok := strings.Cut(hostPart, "/"); ok {
+		// "example.com/path" is a host with a path; "10.0.0.0/24" is a CIDR.
+		h := before
+		if hh, _, err := net.SplitHostPort(before); err == nil {
+			h = hh
+		}
+		if _, err := netip.ParseAddr(h); err != nil {
+			hostPart = before
+		}
 	}
 
 	host, port, err := splitHostPort(hostPart)
@@ -125,7 +135,7 @@ func Parse(spec string, ports []int) ([]Target, error) {
 			if s == "" {
 				s = SchemeForPort(p)
 			}
-			out = append(out, Target{Scheme: s, Host: h, Port: p})
+			out = append(out, Target{Scheme: s, Host: h, Port: p, Explicit: scheme != ""})
 		}
 	}
 	return out, nil

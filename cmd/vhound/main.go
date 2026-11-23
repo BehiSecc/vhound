@@ -27,6 +27,10 @@ var version = "dev"
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop() // a second Ctrl-C now exits immediately
+	}()
 	os.Exit(run(ctx, os.Args[1:], env{
 		stdin:      os.Stdin,
 		stdinPiped: !isTerminal(os.Stdin),

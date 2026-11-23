@@ -34,6 +34,8 @@ func TestParse(t *testing.T) {
 		{"::1", []int{80}, []string{"http://[::1]:80"}},
 		{"[::1]:8443", nil, []string{"https://[::1]:8443"}},
 		{"my-host.example.com:81", nil, []string{"http://my-host.example.com:81"}},
+		{"example.com/", []int{80}, []string{"http://example.com:80"}},
+		{"example.com:8443/app", nil, []string{"https://example.com:8443"}},
 	}
 	for _, tt := range tests {
 		got, err := Parse(tt.spec, tt.ports)
@@ -44,6 +46,14 @@ func TestParse(t *testing.T) {
 		if !reflect.DeepEqual(strs(got), tt.want) {
 			t.Errorf("Parse(%q) = %v, want %v", tt.spec, strs(got), tt.want)
 		}
+	}
+}
+
+func TestParseExplicitScheme(t *testing.T) {
+	a, _ := Parse("https://10.0.0.5", nil)
+	b, _ := Parse("10.0.0.5:443", nil)
+	if !a[0].Explicit || b[0].Explicit {
+		t.Errorf("explicit flags: %v %v", a[0].Explicit, b[0].Explicit)
 	}
 }
 

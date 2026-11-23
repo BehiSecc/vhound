@@ -29,6 +29,7 @@ type Fingerprint struct {
 	Lines    int
 	Title    string // normalized, for comparison
 	Location string // normalized, for comparison
+	LocPath  string // Location without query or fragment
 	Hash     uint64 // of the normalized body
 
 	RawTitle    string
@@ -38,41 +39,78 @@ type Fingerprint struct {
 	shingles []uint64 // sorted, unique
 }
 
-func fingerprint(r *Response, vhost string) *Fingerprint {
-	norm := normalize(r.Body, vhost)
+// fingerprint summarizes r after masking every name in masks (see maskSet).
+func fingerprint(r *Response, masks []string) *Fingerprint {
+	norm := normalize(r.Body, masks)
 	fp := &Fingerprint{
 		Status:      r.Status,
-		Length:      len(r.Body),
+		Length:      r.Size,
 		Words:       len(bytes.Fields(r.Body)),
 		Lines:       countLines(r.Body),
 		Hash:        hash64(norm),
-		RawTitle:    extractTitle(r.Body),
-		RawLocation: r.Header.Get("Location"),
-		Server:      r.Header.Get("Server"),
+		RawTitle:    sanitize(extractTitle(r.Body)),
+		RawLocation: sanitize(r.Header.Get("Location")),
+		Server:      sanitize(r.Header.Get("Server")),
 		shingles:    shingles(norm),
 	}
-	fp.Title = string(normalize([]byte(fp.RawTitle), vhost))
-	fp.Location = string(normalize([]byte(fp.RawLocation), vhost))
+	if fp.Length < len(r.Body) {
+		fp.Length = len(r.Body)
+	}
+	fp.Title = string(normalize([]byte(fp.RawTitle), masks))
+	fp.Location = string(normalize([]byte(fp.RawLocation), masks))
+	fp.LocPath = fp.Location
+	if i := strings.IndexAny(fp.LocPath, "?#"); i >= 0 {
+		fp.LocPath = fp.LocPath[:i]
+	}
 	return fp
 }
 
 // HashString returns the body hash as hex.
 func (f *Fingerprint) HashString() string { return fmt.Sprintf("%016x", f.Hash) }
 
-// normalize lowercases b and masks every occurrence of vhost.
+// maskSet returns the names to mask for a request to host on a target with
+// the given base domains, longest first so "a.corp.htb" is masked before
+// "corp.htb". Base domains are masked in every response, probes included,
+// so a page that mentions the domain compares equal whichever name was
+// requested.
 //
-// Only dotted names are masked: a bare name such as "site" or a label like
-// "admin" also occurs as an ordinary word, and masking it would make a
-// catch-all page look different from the baseline. Pages that echo bare
-// names or labels are still caught, because the random probes echo random
-// names and calibration treats that as normal variation.
-func normalize(b []byte, vhost string) []byte {
-	out := bytes.ToLower(b)
-	v := strings.ToLower(vhost)
-	if !strings.Contains(v, ".") {
-		return out
+// Only dotted names are masked: a bare name such as "site" also occurs as
+// an ordinary word, and masking it would make a catch-all page look
+// different from the baseline. Pages that echo bare names are still
+// caught, because the random probes echo random names and the template
+// treats that as normal variation.
+func maskSet(host string, bases []string) []string {
+	var out []string
+	for _, n := range append([]string{host}, bases...) {
+		n = strings.ToLower(n)
+		if strings.Contains(n, ".") && !slices.Contains(out, n) {
+			out = append(out, n)
+		}
 	}
-	return bytes.ReplaceAll(out, []byte(v), []byte(hostToken))
+	slices.SortStableFunc(out, func(a, b string) int { return len(b) - len(a) })
+	return out
+}
+
+// normalize lowercases b and replaces every mask with hostToken.
+func normalize(b []byte, masks []string) []byte {
+	out := bytes.ToLower(b)
+	for _, m := range masks {
+		out = bytes.ReplaceAll(out, []byte(m), []byte(hostToken))
+	}
+	return out
+}
+
+// sanitize drops control and bidi characters from server-supplied text so
+// a hostile title or header cannot rewrite the user's terminal.
+func sanitize(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r < 0x20, r == 0x7f, r >= 0x80 && r < 0xa0,
+			r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func countLines(b []byte) int {

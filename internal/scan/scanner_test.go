@@ -9,6 +9,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
+	"io"
+	"log"
 	"math/big"
 	mrand "math/rand/v2"
 	"net"
@@ -18,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -292,6 +295,120 @@ func TestScanUnreachableTarget(t *testing.T) {
 	c := run(t, Config{Words: []string{"dev"}, Domains: []string{"corp.test"}, Options: Options{Timeout: time.Second}}, serverTarget(t, "http://"+addr))
 	if len(c.infos) != 1 || c.infos[0].Err == nil {
 		t.Fatalf("want one unreachable target, got %+v", c.infos)
+	}
+}
+
+// A static site that mentions its own domain must not report the apex or
+// names it links to.
+func TestScanStaticSiteMentioningDomain(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostOnly(r) == "dev.corp.test" {
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+			return
+		}
+		fmt.Fprint(w, `<html><title>Corp</title><a href="https://www.corp.test/">home</a> mail webmaster@corp.test</html>`)
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: []string{"www", "dev", "mail"}, Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.corp.test"}) {
+		t.Fatalf("hits %v", got)
+	}
+}
+
+// Real vhosts that share a stock redirect body but point elsewhere are all
+// reported.
+func TestScanSameBodyDifferentRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := hostOnly(r)
+		if strings.HasPrefix(h, "app") {
+			w.Header().Set("Location", "https://"+h+"/")
+			w.WriteHeader(http.StatusMovedPermanently)
+			fmt.Fprint(w, "<html><head><title>301 Moved Permanently</title></head><body><center><h1>301 Moved Permanently</h1></center><hr><center>nginx</center></body></html>")
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	defer srv.Close()
+
+	var words []string
+	for i := range 10 {
+		words = append(words, fmt.Sprintf("app%d", i))
+	}
+	c := run(t, Config{Words: words, Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
+	if len(c.hits) != 10 || len(c.notes) != 0 {
+		t.Errorf("%d hits, notes %v; want 10 hits and no notes", len(c.hits), c.notes)
+	}
+}
+
+// Responses that only say "slow down" are never reported as vhosts.
+func TestScanRateLimitedIsNotAHit(t *testing.T) {
+	var n atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.Add(1) > 15 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			fmt.Fprint(w, "slow down")
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	defer srv.Close()
+
+	var words []string
+	for i := range 20 {
+		words = append(words, fmt.Sprintf("w%d", i))
+	}
+	c := run(t, Config{Words: words, Domains: []string{"corp.test"}, Concurrency: 20}, serverTarget(t, srv.URL))
+	if len(c.hits) != 0 {
+		t.Errorf("rate-limited responses reported as hits: %v", c.hosts())
+	}
+	if len(c.notes) != 1 || !strings.Contains(c.notes[0], "429/5xx") {
+		t.Errorf("notes %v", c.notes)
+	}
+}
+
+// A TLS port whose scheme was guessed as http is rescanned as https.
+func TestScanSwitchesToHTTPS(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostOnly(r) == "dev.corp.test" {
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+			return
+		}
+		fmt.Fprint(w, "default page")
+	}))
+	srv.Config.ErrorLog = log.New(io.Discard, "", 0) // plain-HTTP probes log handshake errors
+	srv.StartTLS()
+	defer srv.Close()
+
+	tg := serverTarget(t, strings.TrimPrefix(srv.URL, "https://")) // scheme guessed from port: http
+	if tg.Scheme != "http" {
+		t.Fatalf("setup: scheme %s", tg.Scheme)
+	}
+	c := run(t, Config{Words: []string{"dev", "www"}, Domains: []string{"corp.test"}}, tg)
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.corp.test"}) {
+		t.Fatalf("hits %v, infos %+v", got, c.infos)
+	}
+	if c.infos[0].Target.Scheme != "https" {
+		t.Errorf("target not switched: %+v", c.infos[0].Target)
+	}
+}
+
+// An SSO redirect to an identity provider is not the target's domain.
+func TestScanIgnoresExternalRedirect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://login.microsoftonline.com/common/oauth2/authorize", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{Words: []string{"dev"}, Discovery: true}, serverTarget(t, srv.URL))
+	if len(c.infos) != 1 || len(c.infos[0].Domains) != 0 {
+		t.Fatalf("infos %+v", c.infos)
+	}
+	for _, f := range c.infos[0].Found {
+		if strings.Contains(f.Name, "microsoftonline") {
+			t.Errorf("external name kept: %v", f)
+		}
 	}
 }
 

@@ -28,7 +28,8 @@ const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 type Response struct {
 	Status int
 	Header http.Header
-	Body   []byte
+	Body   []byte // at most Options.MaxBody bytes
+	Size   int    // full body size when known (Content-Length), else len(Body)
 }
 
 // dialFunc dials a TCP address, possibly through a proxy.
@@ -83,6 +84,9 @@ func dialConnect(ctx context.Context, d *net.Dialer, p *url.URL, addr string) (n
 	if err != nil {
 		return nil, fmt.Errorf("proxy: %w", err)
 	}
+	// Abort the handshake as soon as ctx ends, not only at the deadline.
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 	if p.Scheme == "https" {
 		tc := tls.Client(conn, &tls.Config{ServerName: p.Hostname()})
 		if err := tc.HandshakeContext(ctx); err != nil {
@@ -119,6 +123,9 @@ func dialConnect(ctx context.Context, d *net.Dialer, p *url.URL, addr string) (n
 	if br.Buffered() > 0 {
 		conn.Close()
 		return nil, fmt.Errorf("proxy: unexpected data after CONNECT response")
+	}
+	if !stop() { // ctx ended and the conn is already closed
+		return nil, ctx.Err()
 	}
 	conn.SetDeadline(time.Time{})
 	return conn, nil
@@ -187,17 +194,6 @@ func newClient(t target.Target, opts *Options, dial dialFunc, g *gate, reqs *ato
 
 func (c *client) close() { c.tr.CloseIdleConnections() }
 
-// ping checks that the target accepts TCP connections.
-func (c *client) ping(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
-	defer cancel()
-	conn, err := c.dial(ctx, c.t.Addr())
-	if err != nil {
-		return err
-	}
-	return conn.Close()
-}
-
 // hostHeader returns the Host header for vhost, adding the port when it is
 // not the scheme default.
 func (c *client) hostHeader(vhost string) string {
@@ -261,7 +257,11 @@ func (c *client) do(ctx context.Context, vhost string) (*Response, error) {
 	if err != nil {
 		return nil, unwrapURLError(err)
 	}
-	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+	size := len(body)
+	if resp.ContentLength > int64(size) {
+		size = int(resp.ContentLength)
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body, Size: size}, nil
 }
 
 // unwrapURLError drops the "Get "https://...": " prefix, which repeats the
@@ -286,7 +286,7 @@ func newGate(concurrency, rate int) *gate {
 	}
 	g := &gate{sem: make(chan struct{}, concurrency)}
 	if rate > 0 {
-		g.tick = time.NewTicker(time.Second / time.Duration(rate))
+		g.tick = time.NewTicker(max(time.Second/time.Duration(rate), time.Microsecond))
 	}
 	return g
 }

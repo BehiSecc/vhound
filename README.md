@@ -60,6 +60,12 @@ Targets can be an IP, hostname, `host:port`, URL, CIDR (`10.0.0.0/24`) or range 
 
 On HTTPS, each request carries the candidate as SNI, so vhosts that are routed by SNI are found too. If the server rejects unknown names during the TLS handshake, failures count as "not found" instead of errors.
 
+A few more details:
+- **Rate limits:** 429, 502, 503 and 504 responses are retried once after `Retry-After`. They are never reported as vhosts; the target's summary says how many were skipped.
+- **Wrong scheme:** if a port's scheme was guessed and the port speaks the other protocol, vhound switches scheme on its own.
+- **Proxy:** with `-x`, reverse DNS is skipped so the target IP is not leaked to the local resolver.
+- **Third parties:** redirects to identity providers and CDNs, such as `login.microsoftonline.com`, never become base domains.
+
 ## Flags
 
 | Flag | Default | Description |

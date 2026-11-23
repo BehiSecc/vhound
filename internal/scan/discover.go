@@ -78,6 +78,29 @@ func junkDomain(d string) bool {
 		d == "example.com" || d == "example.org" || d == "invalid"
 }
 
+// thirdParty are identity providers, CDNs and SaaS hosts that targets
+// redirect to or share certificates with. They are never the target's own
+// domain, so they are neither candidates nor base domains.
+var thirdParty = map[string]bool{
+	"microsoftonline.com": true, "microsoft.com": true, "live.com": true, "office.com": true,
+	"office365.com": true, "windows.net": true, "azurewebsites.net": true, "azureedge.net": true,
+	"google.com": true, "googleapis.com": true, "gstatic.com": true, "googleusercontent.com": true,
+	"okta.com": true, "oktapreview.com": true, "auth0.com": true, "onelogin.com": true,
+	"duosecurity.com": true, "pingone.com": true, "pingidentity.com": true, "amazoncognito.com": true,
+	"amazonaws.com": true, "cloudfront.net": true, "cloudflare.com": true, "cloudflaressl.com": true,
+	"cloudflareaccess.com": true, "akamai.net": true, "akamaihd.net": true, "akamaiedge.net": true,
+	"fastly.net": true, "github.com": true, "gitlab.com": true, "facebook.com": true, "apple.com": true,
+	"salesforce.com": true, "force.com": true, "zendesk.com": true, "atlassian.net": true,
+	"shopify.com": true, "myshopify.com": true, "herokuapp.com": true, "wpengine.com": true,
+	"letsencrypt.org": true,
+}
+
+// external reports whether a discovered name belongs to a third party.
+func external(name string) bool {
+	d, err := publicsuffix.EffectiveTLDPlusOne(name)
+	return err == nil && thirdParty[d]
+}
+
 // inferDomains picks base domains from discovered names when the user gave
 // none: the registrable domain of each redirect or certificate name.
 func inferDomains(found []Found) []string {
@@ -89,7 +112,7 @@ func inferDomains(found []Found) []string {
 				continue
 			}
 			d, err := publicsuffix.EffectiveTLDPlusOne(f.Name)
-			if err != nil || junkDomain(d) || seen[d] {
+			if err != nil || junkDomain(d) || thirdParty[d] || seen[d] {
 				continue
 			}
 			seen[d] = true
