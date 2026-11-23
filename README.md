@@ -20,13 +20,13 @@ vhound 10.10.10.5 -d corp.htb
 
 ```text
 ✗ https://10.10.10.5:443  unreachable: dial tcp 10.10.10.5:443: connect: connection refused
-» http://10.10.10.5:80  corp.htb  · 603 hosts
+» http://10.10.10.5:80  corp.htb  · 3531 hosts
   found    corp.htb (redirect)
 corp.htb                        200  12.4KB   Corp  http://10.10.10.5:80  [redirect]
 dev.corp.htb                    200  3.1KB    Dev Portal  http://10.10.10.5:80
 admin.corp.htb                  302  154B     → /login  http://10.10.10.5:80
 api.corp.htb                    404  27B      http://10.10.10.5:80
-✓ 4 vhosts · 1 target · 614 requests in 1.4s · 1 unreachable
+✓ 4 vhosts · 1 target · 3542 requests in 1.4s · 1 unreachable
 ```
 
 Results go to stdout; target info, progress and the summary go to stderr, so piping works as expected.
@@ -65,7 +65,7 @@ On HTTPS, each request carries the candidate as SNI, so vhosts that are routed b
 | Flag | Default | Description |
 | --- | --- | --- |
 | `-d`, `-domain` | target hostname or discovered | Base domain; repeatable or comma-separated |
-| `-w`, `-wordlist` | built-in (603 names) | Wordlist file, `-` for stdin |
+| `-w`, `-wordlist` | built-in (3,500+ names) | Wordlist file, `-` for stdin |
 | `-t`, `-target` / `-l`, `-list` | | Targets as flags or from a file (`-` for stdin) |
 | `-p`, `-ports` | `80,443` | Ports for targets without one, e.g. `80,8000-8010` |
 | `-path` | `/` | Request path |
