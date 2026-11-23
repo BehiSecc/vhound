@@ -14,16 +14,26 @@ import (
 // Target is one server endpoint to scan.
 type Target struct {
 	Scheme   string // "http" or "https"
-	Host     string // IP or hostname to connect to
+	Host     string // IP or hostname as given
 	Port     int
-	Explicit bool // scheme was given by the user, not guessed from the port
+	Explicit bool   // scheme was given by the user, not guessed from the port
+	IP       string // address a hostname was pinned to; empty for IP targets
 }
 
-// Addr returns host:port for dialing.
-func (t Target) Addr() string { return net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) }
+// Addr returns the address to dial: the pinned IP when there is one, so
+// every request of a scan reaches the same server.
+func (t Target) Addr() string {
+	host := t.Host
+	if t.IP != "" {
+		host = t.IP
+	}
+	return net.JoinHostPort(host, strconv.Itoa(t.Port))
+}
 
 // String returns the target as a URL without path, e.g. https://10.0.0.5:443.
-func (t Target) String() string { return t.Scheme + "://" + t.Addr() }
+func (t Target) String() string {
+	return t.Scheme + "://" + net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
+}
 
 // IsIP reports whether the target host is an IP address.
 func (t Target) IsIP() bool { return net.ParseIP(t.Host) != nil }

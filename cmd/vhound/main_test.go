@@ -46,6 +46,9 @@ func TestBuildConfigErrors(t *testing.T) {
 		{"10.0.0.5", "-c", "0"},
 		{"10.0.0.5", "-d", "bad domain"},
 		{"-l", "-", "-w", "-"},
+		{"10.0.0.5", "-hosts", "-", "-w", "-"},
+		{"10.0.0.5", "-hosts", "/nonexistent/hosts.txt"},
+		{"10.0.0.5", "-sni", "bad name"},
 		{"-d", "corp.htb"},
 	} {
 		o, err := parseArgs(args, io.Discard)
@@ -56,6 +59,37 @@ func TestBuildConfigErrors(t *testing.T) {
 		if _, _, err := buildConfig(o, e); err == nil {
 			t.Errorf("buildConfig(%v) succeeded, want error", args)
 		}
+	}
+}
+
+// -hosts supplies full names and replaces the built-in words, unless -w
+// asks for words too.
+func TestHostsFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "hosts.txt")
+	os.WriteFile(file, []byte("App.Example.com\nhttps://intra.corp.htb/login\nnot a host\n# comment\n"), 0o644)
+
+	o, _ := parseArgs([]string{"10.0.0.5", "-hosts", file, "-sni", "none"}, io.Discard)
+	e, _, errb := testEnv("")
+	cfg, _, err := buildConfig(o, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.Hosts, []string{"app.example.com", "intra.corp.htb"}) || cfg.Words != nil {
+		t.Errorf("hosts %v, %d words", cfg.Hosts, len(cfg.Words))
+	}
+	if cfg.SNI != scan.SNINone {
+		t.Errorf("sni %q", cfg.SNI)
+	}
+	if !strings.Contains(errb.String(), "skipped 1 invalid") {
+		t.Errorf("no warning about the invalid line: %q", errb)
+	}
+
+	words := filepath.Join(t.TempDir(), "w.txt")
+	os.WriteFile(words, []byte("dev\n"), 0o644)
+	o, _ = parseArgs([]string{"10.0.0.5", "-hosts", file, "-w", words, "-sni", "Front.Example.com"}, io.Discard)
+	e, _, _ = testEnv("")
+	if cfg, _, err = buildConfig(o, e); err != nil || len(cfg.Words) != 1 || len(cfg.Hosts) != 2 || cfg.SNI != "front.example.com" {
+		t.Errorf("with -w: %d words, %d hosts, sni %q, err %v", len(cfg.Words), len(cfg.Hosts), cfg.SNI, err)
 	}
 }
 
@@ -126,5 +160,9 @@ func TestFormatHit(t *testing.T) {
 	want := "admin.corp.htb                  302  0B       → /login  http://10.0.0.5:80  [tls]"
 	if got != want {
 		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	got = formatHit(scan.Result{Host: "billing.corp.htb", Status: 403, Length: 153, Title: "403 Forbidden", Target: "http://10.0.0.5:80", Source: "wordlist", Diff: "headers"}, false)
+	if !strings.HasSuffix(got, "http://10.0.0.5:80  (headers differ)") {
+		t.Errorf("header-only hit: %q", got)
 	}
 }

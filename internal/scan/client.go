@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,12 +26,19 @@ import (
 // DefaultUserAgent is sent unless -H overrides it.
 const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 
+// SNINone as Options.SNI sends no SNI at all.
+const SNINone = "none"
+
 // Response is the part of an HTTP response vhound compares.
 type Response struct {
 	Status int
 	Header http.Header
-	Body   []byte // at most Options.MaxBody bytes
-	Size   int    // full body size when known (Content-Length), else len(Body)
+	Body   []byte            // at most Options.MaxBody bytes
+	Size   int               // full body size when known (Content-Length), else len(Body)
+	Cert   *x509.Certificate // leaf certificate on HTTPS
+
+	at    time.Time // when the response arrived
+	epoch int       // pacer epoch the request was sent in
 }
 
 // dialFunc dials a TCP address, possibly through a proxy.
@@ -151,31 +160,36 @@ func tlsConfig(sni string) *tls.Config {
 
 // client sends requests for many virtual hosts to one target.
 type client struct {
-	t       target.Target
-	opts    *Options
-	dial    dialFunc
-	gate    *gate
-	hc      *http.Client
-	tr      *http.Transport
-	maxBody int64
-	reqs    *atomic.Int64
+	t        target.Target
+	opts     *Options
+	dial     dialFunc
+	gate     *gate
+	pace     *pacer
+	hc       *http.Client
+	tr       *http.Transport
+	maxBody  int64
+	reqs     *atomic.Int64
+	fixedSNI bool // HTTPS with one SNI for every request (Options.SNI)
 }
 
 func newClient(t target.Target, opts *Options, dial dialFunc, g *gate, reqs *atomic.Int64) *client {
-	c := &client{t: t, opts: opts, dial: dial, gate: g, maxBody: opts.MaxBody, reqs: reqs}
+	c := &client{t: t, opts: opts, dial: dial, gate: g, pace: &pacer{}, maxBody: opts.MaxBody, reqs: reqs}
 	if c.maxBody <= 0 {
 		c.maxBody = 1 << 20
+	}
+	https := t.Scheme == "https"
+	c.fixedSNI = https && opts.SNI != ""
+	dialTarget := func(ctx context.Context) (net.Conn, error) {
+		conn, err := dial(ctx, t.Addr())
+		if err != nil {
+			return nil, &DialError{err}
+		}
+		return conn, nil
 	}
 	c.tr = &http.Transport{
 		// Every connection goes to the target, whatever the URL host is.
 		// For HTTPS the URL host is the vhost, so Go sets SNI to it.
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			conn, err := dial(ctx, t.Addr())
-			if err != nil {
-				return nil, &DialError{err}
-			}
-			return conn, nil
-		},
+		DialContext:           func(ctx context.Context, _, _ string) (net.Conn, error) { return dialTarget(ctx) },
 		TLSClientConfig:       tlsConfig(""),
 		TLSHandshakeTimeout:   opts.Timeout,
 		ResponseHeaderTimeout: opts.Timeout,
@@ -183,6 +197,27 @@ func newClient(t target.Target, opts *Options, dial dialFunc, g *gate, reqs *ato
 		MaxIdleConnsPerHost:   64,
 		IdleConnTimeout:       30 * time.Second,
 		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1 only
+		// With one SNI per vhost a connection is never reused, so close it
+		// instead of leaving hundreds idle on the target.
+		DisableKeepAlives: https && !c.fixedSNI,
+	}
+	if c.fixedSNI {
+		sni := opts.SNI
+		if sni == SNINone {
+			sni = ""
+		}
+		c.tr.DialTLSContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			conn, err := dialTarget(ctx)
+			if err != nil {
+				return nil, err
+			}
+			tc := tls.Client(conn, tlsConfig(sni))
+			if err := tc.HandshakeContext(ctx); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return tc, nil
+		}
 	}
 	c.hc = &http.Client{
 		Transport:     c.tr,
@@ -210,19 +245,31 @@ func (c *client) hostHeader(vhost string) string {
 	return vhost + ":" + strconv.Itoa(port)
 }
 
-// Do requests the configured path with Host (and SNI) set to vhost.
-// Failed requests are retried once.
+// Do requests the configured path once with Host (and SNI) set to vhost.
 func (c *client) Do(ctx context.Context, vhost string) (*Response, error) {
+	// Wait out any back-off before taking a slot, so a throttled target
+	// does not hold slots the other targets could use.
+	epoch, err := c.pace.wait(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if err := c.gate.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer c.gate.release()
 	resp, err := c.do(ctx, vhost)
+	if err != nil {
+		return nil, err
+	}
+	resp.at, resp.epoch = time.Now(), epoch
+	return resp, nil
+}
+
+// DoRetry is Do with one retry for failed requests.
+func (c *client) DoRetry(ctx context.Context, vhost string) (*Response, error) {
+	resp, err := c.Do(ctx, vhost)
 	if err != nil && ctx.Err() == nil {
-		if werr := c.gate.wait(ctx); werr != nil {
-			return nil, werr
-		}
-		resp, err = c.do(ctx, vhost)
+		resp, err = c.Do(ctx, vhost)
 	}
 	return resp, err
 }
@@ -230,11 +277,12 @@ func (c *client) Do(ctx context.Context, vhost string) (*Response, error) {
 func (c *client) do(ctx context.Context, vhost string) (*Response, error) {
 	host := c.hostHeader(vhost)
 	var u string
-	if c.t.Scheme == "https" {
+	if c.t.Scheme == "https" && !c.fixedSNI {
 		u = "https://" + host + c.opts.Path
 	} else {
-		// Plain HTTP shares one connection pool across vhosts.
-		u = "http://" + c.t.Addr() + c.opts.Path
+		// Plain HTTP and fixed-SNI HTTPS share one connection pool across
+		// vhosts; only the Host header changes.
+		u = c.t.Scheme + "://" + c.t.Addr() + c.opts.Path
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -261,7 +309,11 @@ func (c *client) do(ctx context.Context, vhost string) (*Response, error) {
 	if resp.ContentLength > int64(size) {
 		size = int(resp.ContentLength)
 	}
-	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body, Size: size}, nil
+	out := &Response{Status: resp.StatusCode, Header: resp.Header, Body: body, Size: size}
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		out.Cert = resp.TLS.PeerCertificates[0]
+	}
+	return out, nil
 }
 
 // unwrapURLError drops the "Get "https://...": " prefix, which repeats the
@@ -322,4 +374,155 @@ func (g *gate) stop() {
 	if g.tick != nil {
 		g.tick.Stop()
 	}
+}
+
+// Limits of the request spacing a pacer chooses when a target asks the
+// scan to slow down. Variables so tests can shorten them.
+var (
+	// firstSlowInterval is used when the very first request is throttled,
+	// so there is no rate to halve yet.
+	firstSlowInterval = 50 * time.Millisecond
+	maxSlowInterval   = 2 * time.Second
+)
+
+// One 429/5xx answer among concurrent requests can be jitter or a single
+// broken host. The scan slows down once evidenceNeeded of them arrive
+// within evidenceWindow.
+const (
+	evidenceNeeded = 3
+	evidenceWindow = 5 * time.Second
+)
+
+// pacer slows requests to one target after it signals overload (429/5xx).
+// It is separate from the global gate so that one rate-limited target does
+// not hold back the others.
+type pacer struct {
+	mu          sync.Mutex
+	interval    time.Duration // 0 = no extra pacing
+	next        time.Time     // earliest start of the next request
+	pausedUntil time.Time
+	epoch       int           // bumped on every slow-down
+	pending     bool          // the latest slow-downs are not confirmed yet
+	saved       time.Duration // interval before the unconfirmed slow-downs
+	evidence    int           // throttled answers in the current epoch
+	evidenceAt  time.Time     // when the first of them arrived
+
+	last   time.Time    // latest scheduled start
+	recent [8]time.Time // ring of scheduled starts, to measure the rate
+	starts int
+}
+
+// wait blocks until the next request may start and returns the epoch it
+// belongs to.
+func (p *pacer) wait(ctx context.Context) (int, error) {
+	p.mu.Lock()
+	now := time.Now()
+	at := now
+	if p.next.After(at) {
+		at = p.next
+	}
+	if p.pausedUntil.After(at) {
+		at = p.pausedUntil
+	}
+	if p.interval > 0 {
+		p.next = at.Add(p.interval)
+	}
+	p.last = at
+	p.recent[p.starts%len(p.recent)] = at
+	p.starts++
+	epoch := p.epoch
+	p.mu.Unlock()
+	if d := at.Sub(now); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+	return epoch, nil
+}
+
+// throttled records a 429/5xx answer that arrived at the given time for a
+// request sent in epoch. On strong evidence, or once enough such answers
+// came close together, the target is taken to be throttling: every request
+// waits for delay, and the rate is halved so that the requests released
+// then do not arrive as one burst again (the first time from the rate the
+// scan was really sending at, later from the paced rate). Answers to
+// requests sent before the last slow-down are ignored, so one burst counts
+// once. The slow-down is provisional until confirm or resume.
+func (p *pacer) throttled(at time.Time, delay time.Duration, epoch int, strong bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if epoch != p.epoch {
+		return
+	}
+	if p.evidence == 0 || at.Sub(p.evidenceAt) > evidenceWindow {
+		p.evidence, p.evidenceAt = 0, at
+	}
+	p.evidence++
+	if !strong && p.evidence < evidenceNeeded {
+		return
+	}
+	p.evidence = 0
+	p.epoch++
+	if until := at.Add(delay); until.After(p.pausedUntil) {
+		p.pausedUntil = until
+	}
+	if !p.pending {
+		p.pending, p.saved = true, p.interval
+	}
+	switch {
+	case p.interval > 0:
+		p.interval = min(p.interval*2, maxSlowInterval)
+	case p.sendRate() > 0:
+		p.interval = min(time.Duration(2*float64(time.Second)/p.sendRate()), maxSlowInterval)
+	default:
+		p.interval = firstSlowInterval
+	}
+	// Space the next request from the latest one with the new interval.
+	if next := p.last.Add(p.interval); next.After(p.next) {
+		p.next = next
+	}
+}
+
+// confirm keeps the provisional slow-down: the answer went away after
+// waiting, so the target was throttling. It returns the rate now in force.
+func (p *pacer) confirm() (float64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.pending || p.interval == 0 {
+		return 0, false
+	}
+	p.pending = false
+	return float64(time.Second) / float64(p.interval), true
+}
+
+// resume undoes the provisional slow-down: the answer turned out to be the
+// steady one of that host or of the server, not throttling.
+func (p *pacer) resume() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pending {
+		p.pending, p.interval = false, p.saved
+	}
+}
+
+// sendRate returns the recent rate of request starts per second, or 0 when
+// too few were sent to tell. The caller holds p.mu.
+func (p *pacer) sendRate() float64 {
+	n := min(p.starts, len(p.recent))
+	if n < 2 {
+		return 0
+	}
+	oldest := p.recent[0]
+	if p.starts > len(p.recent) {
+		oldest = p.recent[p.starts%len(p.recent)]
+	}
+	span := p.last.Sub(oldest)
+	if span <= 0 {
+		return 0
+	}
+	return float64(n-1) / span.Seconds()
 }

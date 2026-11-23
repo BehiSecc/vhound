@@ -118,6 +118,9 @@ func (p *printer) target(i scan.TargetInfo) {
 	}
 	var b strings.Builder
 	head := paint(c, bold, i.Target.String())
+	if i.Target.IP != "" {
+		head += paint(c, dim, " ("+i.Target.IP+")")
+	}
 	if len(i.Domains) > 0 {
 		d := strings.Join(i.Domains, ", ")
 		if i.AutoDomains {
@@ -183,6 +186,10 @@ func formatHit(r scan.Result, c bool) string {
 		paint(c, dim, r.Target))
 	if r.Source != "wordlist" {
 		s += "  " + paint(c, dim, "["+r.Source+"]")
+	}
+	if r.Diff == "headers" {
+		// Status, size and title equal the default page; say what differs.
+		s += "  " + paint(c, dim, "(headers differ)")
 	}
 	return s
 }

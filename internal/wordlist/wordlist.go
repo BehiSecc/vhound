@@ -6,8 +6,10 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -57,53 +59,139 @@ func Read(r io.Reader) ([]string, error) {
 	return out, sc.Err()
 }
 
-// Expand builds hostnames from words. With base domains, "dev" becomes
-// "dev.example.com" and "%s" is replaced by the domain; each domain itself
-// is included first. Without domains, words are used as-is and %s entries
-// are dropped. IPs, "localhost" and names already under a domain are kept
-// verbatim. Invalid hostnames are skipped.
-func Expand(words, domains []string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(h string) {
-		h = strings.Trim(h, ".")
-		if !seen[h] && ValidHost(h) {
-			seen[h] = true
-			out = append(out, h)
+type kind uint8
+
+const (
+	kindWord     kind = iota // gets the domain appended: dev -> dev.example.com
+	kindTemplate             // contains %s, which the domain replaces
+	kindVerbatim             // an IP or "localhost", used as-is
+)
+
+type entry struct {
+	text string
+	kind kind
+	tmpl bool // a word that was written as "word.%s"
+}
+
+// List is a wordlist prepared for expansion into hostnames. Entries that
+// expand to the same name ("admin" and "admin.%s") are merged, so a scan
+// can stream hostnames without remembering which ones it already produced.
+type List struct {
+	entries []entry
+}
+
+// Compile prepares words (as returned by Read) for expansion.
+func Compile(words []string) *List {
+	l := &List{entries: make([]entry, 0, len(words))}
+	// Only "x.%s" can repeat a plain word. Index the plain words only when
+	// such templates exist, so huge plain lists cost no extra memory.
+	var plain map[string]bool
+	for _, w := range words {
+		if isSuffixTemplate(w) {
+			plain = map[string]bool{}
+			break
 		}
 	}
-	if len(domains) == 0 {
+	if plain != nil {
 		for _, w := range words {
 			if !strings.Contains(w, "%s") {
-				add(w)
-			}
-		}
-		return out
-	}
-	for _, d := range domains {
-		add(d)
-		for _, w := range words {
-			switch {
-			case strings.Contains(w, "%s"):
-				add(strings.ReplaceAll(w, "%s", d))
-			case verbatim(w) || w == d || strings.HasSuffix(w, "."+d):
-				add(w)
-			default:
-				add(w + "." + d)
+				plain[w] = true
 			}
 		}
 	}
-	return out
+	for _, w := range words {
+		w = strings.Trim(w, ".")
+		switch {
+		case w == "":
+		case verbatim(w):
+			l.entries = append(l.entries, entry{text: w, kind: kindVerbatim})
+		case isSuffixTemplate(w):
+			if base := strings.TrimSuffix(w, ".%s"); !plain[base] {
+				plain[base] = true
+				l.entries = append(l.entries, entry{text: base, kind: kindWord, tmpl: true})
+			}
+		case strings.Contains(w, "%s"):
+			l.entries = append(l.entries, entry{text: w, kind: kindTemplate})
+		default:
+			l.entries = append(l.entries, entry{text: w, kind: kindWord})
+		}
+	}
+	return l
+}
+
+// isSuffixTemplate reports whether w has the form "word.%s".
+func isSuffixTemplate(w string) bool {
+	return strings.HasSuffix(w, ".%s") && strings.Count(w, "%s") == 1 && len(w) > 3
+}
+
+// Len returns the number of entries.
+func (l *List) Len() int { return len(l.entries) }
+
+// Hosts yields the hostnames to try for the given base domains, which must
+// be distinct. With domains, each domain comes first, then "dev" becomes
+// "dev.example.com" and "%s" is replaced by the domain. Without domains,
+// words are used as-is and %s entries are dropped. IPs, "localhost" and
+// words that already are names under a domain are kept verbatim. Invalid
+// hostnames are skipped.
+func (l *List) Hosts(domains []string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if len(domains) == 0 {
+			for _, e := range l.entries {
+				if e.kind != kindTemplate && !e.tmpl && ValidHost(e.text) && !yield(e.text) {
+					return
+				}
+			}
+			return
+		}
+		for i, d := range domains {
+			if ValidHost(d) && !yield(d) {
+				return
+			}
+			// Words that are full names under d are used as-is; remember
+			// them so that "www" does not repeat "www.<d>".
+			suffix := "." + d
+			var asIs map[string]bool
+			for _, e := range l.entries {
+				if e.kind == kindWord && strings.HasSuffix(e.text, suffix) {
+					if asIs == nil {
+						asIs = map[string]bool{}
+					}
+					asIs[e.text] = true
+				}
+			}
+			for _, e := range l.entries {
+				var h string
+				switch {
+				case e.kind == kindVerbatim:
+					if i > 0 {
+						continue // once is enough
+					}
+					h = e.text
+				case e.kind == kindTemplate:
+					h = strings.Trim(strings.ReplaceAll(e.text, "%s", d), ".")
+				case strings.HasSuffix(e.text, suffix):
+					h = e.text
+				default:
+					h = e.text + suffix
+					if asIs[h] {
+						continue
+					}
+				}
+				if h != d && ValidHost(h) && !yield(h) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// Expand returns everything Hosts yields for a small list of words.
+func Expand(words, domains []string) []string {
+	return slices.Collect(Compile(words).Hosts(domains))
 }
 
 func verbatim(w string) bool {
 	return w == "localhost" || net.ParseIP(w) != nil
-}
-
-// IsBare reports whether h is a single-label name such as "intranet" or
-// "localhost".
-func IsBare(h string) bool {
-	return !strings.Contains(h, ".") && net.ParseIP(h) == nil
 }
 
 // ValidHost reports whether h can be sent as a Host header name.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"html"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -36,7 +37,76 @@ type Fingerprint struct {
 	RawLocation string
 	Server      string
 
+	// Header signature. Each part is compared only when the baseline
+	// probes agree on it.
+	hNames   string // sorted header names, minus volatile ones
+	hValues  string // values of the headers that identify software or realm
+	hCookies string // sorted cookie names
+
 	shingles []uint64 // sorted, unique
+}
+
+// identityHeaders are compared by value: they name the software behind a
+// vhost or its auth realm.
+var identityHeaders = []string{"Server", "X-Powered-By", "Www-Authenticate", "Content-Type"}
+
+// volatileHeaders come and go between requests for reasons unrelated to
+// the vhost (caching, compression, connection reuse, tracing, throttling),
+// so their presence is not compared.
+var volatileHeaders = map[string]bool{
+	"date": true, "content-length": true, "connection": true, "keep-alive": true,
+	"transfer-encoding": true, "content-encoding": true, "vary": true, "etag": true,
+	"last-modified": true, "expires": true, "age": true, "accept-ranges": true,
+	"set-cookie": true, "location": true, "retry-after": true, "server-timing": true,
+	"report-to": true, "nel": true, "reporting-endpoints": true, "traceparent": true,
+	"tracestate": true, "request-id": true, "via": true, "alt-svc": true,
+	"x-served-by": true, "x-timer": true, "x-varnish": true, "x-runtime": true,
+	"x-response-time": true, "x-github-request-id": true, "x-vcap-request-id": true,
+}
+
+var volatilePrefixes = []string{
+	"x-amz", "cf-", "x-ratelimit", "x-rate-limit", "ratelimit", "x-b3-", "x-akamai",
+	"akamai-", "x-fastly", "x-edge", "x-envoy", "x-cache", "x-trace", "x-request",
+	"x-correlation", "x-datadog", "x-cdn",
+}
+
+func volatileHeader(name string) bool {
+	if volatileHeaders[name] {
+		return true
+	}
+	for _, p := range volatilePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerSignature summarizes response headers: which are present, the
+// values of the identity headers, and the names of cookies being set.
+func headerSignature(h http.Header, masks []string) (names, values, cookies string) {
+	var ns []string
+	for k := range h {
+		if lk := strings.ToLower(k); !volatileHeader(lk) {
+			ns = append(ns, lk)
+		}
+	}
+	slices.Sort(ns)
+	var vs []string
+	for _, k := range identityHeaders {
+		v := h.Get(k)
+		if k == "Content-Type" {
+			v, _, _ = strings.Cut(v, ";")
+		}
+		vs = append(vs, strings.TrimSpace(string(normalize([]byte(v), masks))))
+	}
+	var cs []string
+	for _, c := range h.Values("Set-Cookie") {
+		name, _, _ := strings.Cut(c, "=")
+		cs = append(cs, strings.ToLower(strings.TrimSpace(name)))
+	}
+	slices.Sort(cs)
+	return strings.Join(ns, ","), strings.Join(vs, "\n"), strings.Join(slices.Compact(cs), ",")
 }
 
 // fingerprint summarizes r after masking every name in masks (see maskSet).
@@ -56,6 +126,7 @@ func fingerprint(r *Response, masks []string) *Fingerprint {
 	if fp.Length < len(r.Body) {
 		fp.Length = len(r.Body)
 	}
+	fp.hNames, fp.hValues, fp.hCookies = headerSignature(r.Header, masks)
 	fp.Title = string(normalize([]byte(fp.RawTitle), masks))
 	fp.Location = string(normalize([]byte(fp.RawLocation), masks))
 	fp.LocPath = fp.Location

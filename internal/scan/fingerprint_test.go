@@ -22,7 +22,7 @@ func fp(status int, body, vhost string) *Fingerprint {
 }
 
 // grp builds a group from probes: host -> response.
-func grp(bases []string, ps ...probe) *group { return newGroup("t", ps, bases) }
+func grp(bases []string, ps ...probe) *group { return newBaseline(bases).addGroup("t", "t", true, ps) }
 
 func TestNormalizeMasksHost(t *testing.T) {
 	got := string(normalize([]byte("Welcome to DEV.corp.htb! Tenant dev not found"), maskSet("dev.corp.htb", nil)))
@@ -61,12 +61,12 @@ func TestApexOnPageMentioningDomain(t *testing.T) {
 		probe{host: "p0z7m1.corp.htb", resp: resp(200, fmt.Sprintf(page, "p0z7m1.corp.htb"))},
 	)
 	apex := fingerprint(resp(200, fmt.Sprintf(page, "corp.htb")), maskSet("corp.htb", bases))
-	if !g.match(apex) {
+	if !g.matches(apex) {
 		t.Error("apex on a catch-all mentioning the domain was not matched")
 	}
 	static := "<p>Coming soon. Contact webmaster@corp.htb.</p>"
 	g = grp(bases, probe{host: "k3x9q2.corp.htb", resp: resp(200, static)}, probe{host: "p0z7m1.corp.htb", resp: resp(200, static)})
-	if !g.match(fingerprint(resp(200, static), maskSet("corp.htb", bases))) {
+	if !g.matches(fingerprint(resp(200, static), maskSet("corp.htb", bases))) {
 		t.Error("apex on a static page mentioning the domain was not matched")
 	}
 }
@@ -92,13 +92,13 @@ func TestTemplateTinyDynamicPage(t *testing.T) {
 		probe{host: "p0z7m1.x", resp: resp(200, fmt.Sprintf(tiny, "p0z7m1", "77c0"))},
 		probe{host: "w5n8b4.x", resp: resp(200, fmt.Sprintf(tiny, "w5n8b4", "e3d9"))},
 	)
-	if !g.match(fp(200, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
+	if !g.matches(fp(200, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
 		t.Error("catch-all response was not matched")
 	}
-	if g.match(fp(200, `{"status":"ok","service":"billing","version":"2.4.1"}`, "billing.x")) {
+	if g.matches(fp(200, `{"status":"ok","service":"billing","version":"2.4.1"}`, "billing.x")) {
 		t.Error("distinct response was matched")
 	}
-	if g.match(fp(404, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
+	if g.matches(fp(404, fmt.Sprintf(tiny, "dev", "0b5e"), "dev.x")) {
 		t.Error("different status was matched")
 	}
 }
@@ -107,13 +107,13 @@ func TestTemplateStaticPage(t *testing.T) {
 	body := strings.Repeat("welcome to the default server page ", 40)
 	page := "<html><title>Default</title><body>" + body + "</body></html>"
 	g := grp(nil, probe{host: "a.x", resp: resp(200, page)}, probe{host: "b.x", resp: resp(200, page)})
-	if !g.match(fp(200, page+"<!-- 1700000000 -->", "c.x")) {
+	if !g.matches(fp(200, page+"<!-- 1700000000 -->", "c.x")) {
 		t.Error("default page with one extra token was not matched")
 	}
-	if g.match(fp(200, "<html><title>Staging</title><body>"+body+"</body></html>", "staging.x")) {
+	if g.matches(fp(200, "<html><title>Staging</title><body>"+body+"</body></html>", "staging.x")) {
 		t.Error("page with a different title was matched")
 	}
-	if g.match(fp(200, "<html><title>Default</title><body>"+body+strings.Repeat("internal build artifacts and release notes ", 10)+"</body></html>", "dev.x")) {
+	if g.matches(fp(200, "<html><title>Default</title><body>"+body+strings.Repeat("internal build artifacts and release notes ", 10)+"</body></html>", "dev.x")) {
 		t.Error("default template with a lot more content was matched")
 	}
 }
@@ -121,14 +121,14 @@ func TestTemplateStaticPage(t *testing.T) {
 // Small real responses must not hide behind an empty baseline body.
 func TestTemplateEmptyBaseline(t *testing.T) {
 	g := grp(nil, probe{host: "a.x", resp: resp(404, "")}, probe{host: "b.x", resp: resp(404, "")})
-	if g.match(fp(404, `{"error":"not found"}`, "api.x")) {
+	if g.matches(fp(404, `{"error":"not found"}`, "api.x")) {
 		t.Error("JSON 404 matched an empty 404 baseline")
 	}
 	g = grp(nil, probe{host: "a.x", resp: resp(200, "")}, probe{host: "b.x", resp: resp(200, "")})
-	if g.match(fp(200, "OK ready", "health.x")) {
+	if g.matches(fp(200, "OK ready", "health.x")) {
 		t.Error("short body matched an empty 200 baseline")
 	}
-	if !g.match(fp(200, "", "c.x")) {
+	if !g.matches(fp(200, "", "c.x")) {
 		t.Error("empty body did not match an empty baseline")
 	}
 }
@@ -141,14 +141,14 @@ func TestTemplateRedirectWithToken(t *testing.T) {
 		probe{host: "b.x", resp: redirect(302, "/login?state=c91d0")},
 		probe{host: "c.x", resp: redirect(302, "/login?state=77ab2")},
 	)
-	if !g.match(fingerprint(redirect(302, "/login?state=0e5f9"), nil)) {
+	if !g.matches(fingerprint(redirect(302, "/login?state=0e5f9"), nil)) {
 		t.Error("redirect with a fresh state token was not matched")
 	}
-	if g.match(fingerprint(redirect(302, "/portal/"), nil)) {
+	if g.matches(fingerprint(redirect(302, "/portal/"), nil)) {
 		t.Error("redirect to another path was matched")
 	}
 	exact := grp(nil, probe{host: "a.x", resp: redirect(302, "/login?next=/")}, probe{host: "b.x", resp: redirect(302, "/login?next=/")})
-	if exact.match(fingerprint(redirect(302, "/login?next=/admin"), nil)) {
+	if exact.matches(fingerprint(redirect(302, "/login?next=/admin"), nil)) {
 		t.Error("stable query differs but was matched")
 	}
 }

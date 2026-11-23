@@ -77,6 +77,7 @@ func (l listFlag) split() []string {
 type options struct {
 	targets, domains, headers                  listFlag
 	list, wordlist, ports, path, proxy, output string
+	hosts, sni                                 string
 	filterCodes, filterSizes                   string
 	hostPort, concurrency, rate                int
 	timeout                                    time.Duration
@@ -108,6 +109,8 @@ func parseArgs(args []string, stderr io.Writer) (*options, error) {
 	list(&o.headers, "H", "header")
 	str(&o.list, "", "l", "list")
 	str(&o.wordlist, "", "w", "wordlist")
+	str(&o.hosts, "", "hosts")
+	str(&o.sni, "", "sni")
 	str(&o.ports, "", "p", "ports")
 	str(&o.path, "/", "path")
 	str(&o.proxy, "", "x", "proxy")
@@ -156,6 +159,7 @@ Targets:
 Examples:
   vhound 10.10.10.5 -d corp.htb
   vhound https://203.0.113.7 -d example.com -w subdomains.txt
+  vhound 198.51.100.0/24 -hosts known-subdomains.txt -p 443
   cat ips.txt | vhound -d example.com -p 80,8080,8443 -json -o hits.jsonl
 
 Input:
@@ -163,6 +167,8 @@ Input:
                        default: the target's hostname, or domains found on the target
   -w, -wordlist FILE   words, one per line; %s is replaced by the domain; - for stdin
                        (default: built-in list of common vhost names)
+  -hosts FILE          full hostnames, tried as they are on every target; - for stdin
+                       (without -w, only these and names found on the target are tried)
   -l, -list FILE       targets, one per line; - for stdin
   -p, -ports LIST      ports for targets without one, e.g. 80,443,8000-8010
 
@@ -171,6 +177,8 @@ Request:
   -H, -header "K: V"   extra header, repeatable (overrides User-Agent and Accept)
   -host-port PORT      port to put in the Host header, e.g. when scanning through
                        a tunnel on another local port (default: target port)
+  -sni NAME            HTTPS: send this SNI with every request and vary only the Host
+                       header; "none" sends no SNI (default: each candidate as SNI)
   -x, -proxy URL       http://, https:// or socks5:// proxy (CONNECT is used)
   -c N                 concurrent requests (default 40)
   -rate N              max requests per second (default unlimited)
@@ -179,7 +187,8 @@ Request:
 Filter:
   -fc CODES            never report these status codes, e.g. 400,404
   -fs SIZES            never report these body sizes in bytes
-  -no-discovery        skip names from reverse DNS, TLS certificates and redirects
+  -no-discovery        skip names from reverse DNS, certificates, redirects, cookies
+                       and links, and guessed twins of found names (portal-dev, ...)
 
 Output:
   -json                JSON lines on stdout
@@ -247,8 +256,14 @@ func run(ctx context.Context, args []string, e env) int {
 
 func buildConfig(o *options, e env) (scan.Config, []target.Target, error) {
 	var cfg scan.Config
-	if o.list == "-" && o.wordlist == "-" {
-		return cfg, nil, errors.New("-l and -w cannot both read stdin")
+	stdinUsers := 0
+	for _, f := range []string{o.list, o.wordlist, o.hosts} {
+		if f == "-" {
+			stdinUsers++
+		}
+	}
+	if stdinUsers > 1 {
+		return cfg, nil, errors.New("only one of -l, -w and -hosts can read stdin")
 	}
 
 	var ports []int
@@ -266,7 +281,7 @@ func buildConfig(o *options, e env) (scan.Config, []target.Target, error) {
 			return cfg, nil, err
 		}
 		specs = append(specs, lines...)
-	} else if len(specs) == 0 && e.stdinPiped && o.wordlist != "-" {
+	} else if len(specs) == 0 && e.stdinPiped && stdinUsers == 0 {
 		lines, err := readLines("-", e.stdin)
 		if err != nil {
 			return cfg, nil, err
@@ -284,11 +299,42 @@ func buildConfig(o *options, e env) (scan.Config, []target.Target, error) {
 		return cfg, nil, errors.New("no targets")
 	}
 
-	if cfg.Words, err = wordlist.Load(o.wordlist, e.stdin); err != nil {
-		return cfg, nil, err
+	// A list of full hostnames replaces the built-in words unless -w asks
+	// for words as well.
+	if o.hosts == "" || o.wordlist != "" {
+		if cfg.Words, err = wordlist.Load(o.wordlist, e.stdin); err != nil {
+			return cfg, nil, err
+		}
+		if len(cfg.Words) == 0 {
+			return cfg, nil, errors.New("wordlist is empty")
+		}
 	}
-	if len(cfg.Words) == 0 {
-		return cfg, nil, errors.New("wordlist is empty")
+	if o.hosts != "" {
+		lines, err := readLines(o.hosts, e.stdin)
+		if err != nil {
+			return cfg, nil, err
+		}
+		invalid := 0
+		for _, l := range lines {
+			if h, err := wordlist.NormalizeDomain(l); err == nil {
+				cfg.Hosts = append(cfg.Hosts, h)
+			} else {
+				invalid++
+			}
+		}
+		if invalid > 0 {
+			fmt.Fprintf(e.stderr, "vhound: skipped %d invalid hostnames in %s\n", invalid, o.hosts)
+		}
+		if len(cfg.Hosts) == 0 {
+			return cfg, nil, fmt.Errorf("no hostnames in %s", o.hosts)
+		}
+	}
+	if o.sni != "" && o.sni != scan.SNINone {
+		if cfg.SNI, err = wordlist.NormalizeDomain(o.sni); err != nil {
+			return cfg, nil, fmt.Errorf("invalid -sni %q", o.sni)
+		}
+	} else {
+		cfg.SNI = o.sni
 	}
 	for _, d := range o.domains.split() {
 		nd, err := wordlist.NormalizeDomain(d)

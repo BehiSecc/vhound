@@ -40,6 +40,33 @@ func TestExpandWithoutDomains(t *testing.T) {
 	}
 }
 
+// Lists in VHostScan's format name the same host twice ("admin" and
+// "admin.%s"), and may mix in full names. Each hostname is yielded once.
+func TestHostsNeverRepeat(t *testing.T) {
+	words := []string{"admin", "admin.%s", "dev.%s", "dev", "api.%s", "www", "www.corp.htb", "%s", "%s-old"}
+	got := Expand(words, []string{"corp.htb"})
+	want := []string{"corp.htb", "admin.corp.htb", "dev.corp.htb", "api.corp.htb", "www.corp.htb", "corp.htb-old"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %v\nwant %v", got, want)
+	}
+	// Without a domain, words that only exist as "word.%s" are not used.
+	if got := Expand(words, nil); !reflect.DeepEqual(got, []string{"admin", "dev", "www", "www.corp.htb"}) {
+		t.Errorf("bare: got %v", got)
+	}
+}
+
+func TestHostsStopsEarly(t *testing.T) {
+	n := 0
+	for range Compile([]string{"a", "b", "c"}).Hosts([]string{"x.test"}) {
+		if n++; n == 2 {
+			break
+		}
+	}
+	if n != 2 {
+		t.Errorf("iterated %d times", n)
+	}
+}
+
 func TestNormalizeDomain(t *testing.T) {
 	for in, want := range map[string]string{
 		"Example.com":                "example.com",

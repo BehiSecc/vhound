@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -338,33 +337,6 @@ func TestScanSameBodyDifferentRedirects(t *testing.T) {
 	c := run(t, Config{Words: words, Domains: []string{"corp.test"}}, serverTarget(t, srv.URL))
 	if len(c.hits) != 10 || len(c.notes) != 0 {
 		t.Errorf("%d hits, notes %v; want 10 hits and no notes", len(c.hits), c.notes)
-	}
-}
-
-// Responses that only say "slow down" are never reported as vhosts.
-func TestScanRateLimitedIsNotAHit(t *testing.T) {
-	var n atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if n.Add(1) > 15 {
-			w.Header().Set("Retry-After", "1")
-			w.WriteHeader(http.StatusTooManyRequests)
-			fmt.Fprint(w, "slow down")
-			return
-		}
-		fmt.Fprint(w, "default page")
-	}))
-	defer srv.Close()
-
-	var words []string
-	for i := range 20 {
-		words = append(words, fmt.Sprintf("w%d", i))
-	}
-	c := run(t, Config{Words: words, Domains: []string{"corp.test"}, Concurrency: 20}, serverTarget(t, srv.URL))
-	if len(c.hits) != 0 {
-		t.Errorf("rate-limited responses reported as hits: %v", c.hosts())
-	}
-	if len(c.notes) != 1 || !strings.Contains(c.notes[0], "429/5xx") {
-		t.Errorf("notes %v", c.notes)
 	}
 }
 

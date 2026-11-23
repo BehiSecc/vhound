@@ -1,12 +1,15 @@
 package scan
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 )
 
 const (
@@ -20,6 +23,17 @@ const (
 	extraFactor = 1.5
 	extraShare  = 0.02
 	extraFixed  = 3
+	// maxGroupProbes bounds how many probes a group remembers. The oldest
+	// are dropped first, so a group follows a page that changes over time.
+	maxGroupProbes = 16
+)
+
+// Keys of the groups that are not a DNS suffix.
+const (
+	keyDefault = "\x00default" // the target's own address as Host
+	keyIP      = "\x00ip"      // IP literals as Host
+	keyBare    = ""            // single-label names
+	keyUnknown = "com"         // names under an unrelated domain
 )
 
 // probe is one baseline request.
@@ -38,21 +52,37 @@ type template struct {
 	locExact  bool   // every probe had the same full Location
 	title     string
 	sameTitle bool
-	core      []uint64 // shingles present in every probe, sorted
-	maxVar    int      // most shingles a probe had outside core
-	hashes    map[uint64]bool
-	probes    []*Fingerprint
+	// Header signature of the first probe and whether all probes share it.
+	names, values, cookies             string
+	sameNames, sameValues, sameCookies bool
+
+	core   []uint64 // shingles present in every probe, sorted
+	maxVar int      // most shingles a probe had outside core
+	hashes map[uint64]bool
+	probes []*Fingerprint
 }
 
-func (t *template) match(c *Fingerprint) bool {
-	if c.Status != t.status || c.LocPath != t.locPath || t.locExact && c.Location != t.location {
-		return false
-	}
-	if t.hashes[c.Hash] {
-		return true
-	}
-	if t.sameTitle && c.Title != t.title {
-		return false
+func templateKey(fp *Fingerprint) string { return fmt.Sprintf("%d %s", fp.Status, fp.LocPath) }
+
+// Aspects in which a response can differ from a template, far to near.
+var diffRank = map[string]int{"status": 1, "redirect": 2, "headers": 3, "title": 4, "body": 5}
+
+// differs returns "" when c is this template's page, or the first aspect
+// in which it differs: status, redirect, headers, title or body.
+func (t *template) differs(c *Fingerprint) string {
+	switch {
+	case c.Status != t.status:
+		return "status"
+	case c.LocPath != t.locPath || t.locExact && c.Location != t.location:
+		return "redirect"
+	case t.sameNames && c.hNames != t.names,
+		t.sameValues && c.hValues != t.values,
+		t.sameCookies && c.hCookies != t.cookies:
+		return "headers"
+	case t.hashes[c.Hash]:
+		return ""
+	case t.sameTitle && c.Title != t.title:
+		return "title"
 	}
 	inter := intersectCount(c.shingles, t.core)
 	coverage := 1.0
@@ -62,46 +92,39 @@ func (t *template) match(c *Fingerprint) bool {
 	extra := len(c.shingles) - inter
 	fixed := math.Min(extraFixed, float64(len(t.core))/10)
 	allowed := extraFactor*float64(t.maxVar) + extraShare*float64(len(t.core)) + fixed
-	return coverage >= minCoverage && float64(extra) <= allowed
+	if coverage >= minCoverage && float64(extra) <= allowed {
+		return ""
+	}
+	return "body"
 }
 
-// group holds the probes for one kind of hostname that should not exist,
-// e.g. random names under *.example.com.
-type group struct {
-	name      string
-	templates []*template
-	errs      []error
-}
-
-// newGroup fingerprints probes with the target's base domains masked and
-// builds one template per status and redirect path.
-func newGroup(name string, ps []probe, bases []string) *group {
-	g := &group{name: name}
+// buildTemplates groups probes by status and redirect path.
+func buildTemplates(fps []*Fingerprint) []*template {
+	var out []*template
 	byKey := map[string]*template{}
-	for _, p := range ps {
-		if p.err != nil {
-			g.errs = append(g.errs, p.err)
-			continue
-		}
-		fp := fingerprint(p.resp, maskSet(p.host, bases))
-		key := fmt.Sprintf("%d %s", fp.Status, fp.LocPath)
+	for _, fp := range fps {
+		key := templateKey(fp)
 		t := byKey[key]
 		if t == nil {
-			t = &template{status: fp.Status, locPath: fp.LocPath, location: fp.Location, locExact: true,
-				title: fp.Title, sameTitle: true, hashes: map[uint64]bool{}}
+			t = &template{
+				status: fp.Status, locPath: fp.LocPath, location: fp.Location, locExact: true,
+				title: fp.Title, sameTitle: true,
+				names: fp.hNames, values: fp.hValues, cookies: fp.hCookies,
+				sameNames: true, sameValues: true, sameCookies: true,
+				hashes: map[uint64]bool{},
+			}
 			byKey[key] = t
-			g.templates = append(g.templates, t)
+			out = append(out, t)
 		}
 		t.probes = append(t.probes, fp)
 		t.hashes[fp.Hash] = true
-		if fp.Title != t.title {
-			t.sameTitle = false
-		}
-		if fp.Location != t.location {
-			t.locExact = false
-		}
+		t.sameTitle = t.sameTitle && fp.Title == t.title
+		t.locExact = t.locExact && fp.Location == t.location
+		t.sameNames = t.sameNames && fp.hNames == t.names
+		t.sameValues = t.sameValues && fp.hValues == t.values
+		t.sameCookies = t.sameCookies && fp.hCookies == t.cookies
 	}
-	for _, t := range g.templates {
+	for _, t := range out {
 		t.core = t.probes[0].shingles
 		for _, p := range t.probes[1:] {
 			t.core = intersect(t.core, p.shingles)
@@ -110,12 +133,29 @@ func newGroup(name string, ps []probe, bases []string) *group {
 			t.maxVar = max(t.maxVar, len(p.shingles)-len(t.core))
 		}
 	}
-	return g
+	return out
 }
 
-func (g *group) match(c *Fingerprint) bool {
+// group holds the probes for one kind of hostname that should not exist,
+// e.g. random names under *.example.com.
+type group struct {
+	name   string
+	key    string
+	global bool // applies to every candidate, not only to siblings
+
+	// refresh serializes the network round trips that add probes.
+	refresh sync.Mutex
+
+	// The rest is guarded by baseline.mu.
+	fps       []*Fingerprint
+	errs      []error
+	templates []*template
+	known     map[string]bool // template keys seen so far
+}
+
+func (g *group) matches(c *Fingerprint) bool {
 	for _, t := range g.templates {
-		if t.match(c) {
+		if t.differs(c) == "" {
 			return true
 		}
 	}
@@ -132,64 +172,200 @@ func (g *group) summary() string {
 	}
 	var parts []string
 	for _, t := range g.templates {
-		p := t.probes[0]
-		s := fmt.Sprint(p.Status)
-		if p.Location != "" {
-			s += " → " + strings.ReplaceAll(p.Location, hostToken, "<host>")
-		} else {
-			s += " " + FormatSize(p.Length)
-		}
-		if len(t.probes) > 1 && (t.maxVar > 0 || !t.locExact) {
-			s += " (dynamic)"
-		}
-		parts = append(parts, s)
+		parts = append(parts, t.summary())
 	}
 	return strings.Join(parts, " / ")
 }
 
-// baseline is every group collected for one target.
-type baseline struct {
-	groups []*group
-	bases  []string
-	// rejectErr is set when the server actively refuses random hostnames
-	// (for example a TLS alert for unknown SNI); candidates that fail are
-	// then not-found rather than errors.
-	rejectErr error
+func (t *template) summary() string {
+	p := t.probes[0]
+	s := fmt.Sprint(p.Status)
+	if p.Location != "" {
+		s += " → " + strings.ReplaceAll(p.Location, hostToken, "<host>")
+	} else {
+		s += " " + FormatSize(p.Length)
+	}
+	if len(t.probes) > 1 && (t.maxVar > 0 || !t.locExact) {
+		s += " (dynamic)"
+	}
+	return s
 }
 
-func newBaseline(groups []*group, bases []string) *baseline {
-	b := &baseline{groups: groups, bases: bases}
-	for _, g := range groups {
-		if g.name == "default" || len(g.templates) > 0 || len(g.errs) == 0 {
+// baseline is everything known about how one target answers hostnames
+// that do not exist. It keeps learning during the scan.
+type baseline struct {
+	mu      sync.RWMutex
+	globals []*group
+	byKey   map[string]*group
+	bases   []string
+	// refusal holds the kinds of error ("reject", "timeout") the target
+	// answers unknown hostnames with, when it does not answer over HTTP.
+	refusal map[string]error
+}
+
+func newBaseline(bases []string) *baseline {
+	return &baseline{byKey: map[string]*group{}, bases: bases, refusal: map[string]error{}}
+}
+
+// prints fingerprints r as a request for host: once with the host masked
+// and, for dotted names, once without, because a page can mention the
+// name on its own (a link to www.example.com on www.example.com).
+func (b *baseline) prints(r *Response, host string) []*Fingerprint {
+	out := []*Fingerprint{fingerprint(r, maskSet(host, b.bases))}
+	if strings.Contains(host, ".") {
+		out = append(out, fingerprint(r, maskSet("", b.bases)))
+	}
+	return out
+}
+
+// addGroup registers a group built from setup probes.
+func (b *baseline) addGroup(name, key string, global bool, ps []probe) *group {
+	g := &group{name: name, key: key, global: global, known: map[string]bool{}}
+	for _, p := range ps {
+		if p.err != nil {
+			g.errs = append(g.errs, p.err)
+		} else {
+			g.fps = append(g.fps, fingerprint(p.resp, maskSet(p.host, b.bases)))
+		}
+	}
+	g.templates = buildTemplates(g.fps)
+	for _, t := range g.templates {
+		g.known[templateKey(t.probes[0])] = true
+	}
+	b.mu.Lock()
+	b.byKey[key] = g
+	if global {
+		b.globals = append(b.globals, g)
+	}
+	b.mu.Unlock()
+	return g
+}
+
+// groupFor returns the group that holds siblings of key, creating an
+// empty one that applies only to those siblings when the key is new.
+func (b *baseline) groupFor(key string) *group {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g := b.byKey[key]
+	if g == nil {
+		g = &group{name: groupName(key), key: key, known: map[string]bool{}}
+		b.byKey[key] = g
+	}
+	return g
+}
+
+// globalFor returns the global group closest to key: the base domain it
+// falls under, else the unrelated-domain group.
+func (b *baseline) globalFor(key string) *group {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var best *group
+	for _, g := range b.globals {
+		if g.key == keyDefault || g.key == keyBare {
 			continue
 		}
-		rejected := true
-		for _, err := range g.errs {
-			rejected = rejected && isRejection(err)
-		}
-		if rejected {
-			b.rejectErr = g.errs[0]
-			break
+		under := key == g.key || strings.HasSuffix(key, "."+g.key)
+		if under && (best == nil || len(g.key) > len(best.key)) {
+			best = g
 		}
 	}
-	return b
-}
-
-// isRejection reports whether err is the server refusing the request, as
-// opposed to a timeout or a failure to connect at all.
-func isRejection(err error) bool {
-	var de *DialError
-	var se *StatusError
-	if errors.As(err, &de) || errors.As(err, &se) {
-		return false
+	if best == nil {
+		best = b.byKey[keyUnknown]
 	}
-	var ne net.Error
-	return !(errors.As(err, &ne) && ne.Timeout())
+	return best
 }
 
-// hasStatus reports whether any baseline page had this status.
+func (b *baseline) empty(g *group) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(g.fps) == 0
+}
+
+// add records fresh probes in g and returns the templates whose status
+// and redirect path the group had not shown before.
+func (b *baseline) add(g *group, fps []*Fingerprint) []*template {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g.fps = append(g.fps, fps...)
+	if n := len(g.fps) - maxGroupProbes; n > 0 {
+		g.fps = append([]*Fingerprint(nil), g.fps[n:]...)
+	}
+	g.templates = buildTemplates(g.fps)
+	var fresh []*template
+	for _, t := range g.templates {
+		if k := templateKey(t.probes[0]); !g.known[k] {
+			g.known[k] = true
+			fresh = append(fresh, t)
+		}
+	}
+	return fresh
+}
+
+// applicable returns the groups a candidate with this key is compared
+// with: every global group, the group of its own siblings, and those of
+// its parents, because a wildcard such as *.dev.example.com also answers
+// for a.b.dev.example.com. The caller holds b.mu.
+func (b *baseline) applicable(key string) []*group {
+	groups := b.globals[:len(b.globals):len(b.globals)]
+	for k := key; ; {
+		if g := b.byKey[k]; g != nil && !g.global {
+			groups = append(groups, g)
+		}
+		i := strings.IndexByte(k, '.')
+		if i < 0 {
+			return groups
+		}
+		k = k[i+1:]
+	}
+}
+
+// match reports whether any of the fingerprints of one response looks like
+// a page for hostnames that do not exist.
+func (b *baseline) match(key string, fps ...*Fingerprint) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, g := range b.applicable(key) {
+		if slices.ContainsFunc(fps, g.matches) {
+			return true
+		}
+	}
+	return false
+}
+
+// groupMatches reports whether g knows any of the fingerprints.
+func (b *baseline) groupMatches(g *group, fps ...*Fingerprint) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return slices.ContainsFunc(fps, g.matches)
+}
+
+// isGlobal reports whether key belongs to a global group.
+func (b *baseline) isGlobal(key string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	g := b.byKey[key]
+	return g != nil && g.global
+}
+
+// matchGlobal is match without any sibling group.
+func (b *baseline) matchGlobal(fps ...*Fingerprint) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, fp := range fps {
+		for _, g := range b.globals {
+			if g.matches(fp) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasStatus reports whether unknown hostnames are known to get this status.
 func (b *baseline) hasStatus(status int) bool {
-	for _, g := range b.groups {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, g := range b.globals {
 		for _, t := range g.templates {
 			if t.status == status {
 				return true
@@ -199,21 +375,135 @@ func (b *baseline) hasStatus(status int) bool {
 	return false
 }
 
-// match reports whether c looks like a baseline page. It also returns the
-// highest similarity to any probe, for reporting.
-func (b *baseline) match(c *Fingerprint) (bool, float64) {
-	best := 0.0
-	for _, g := range b.groups {
-		if g.match(c) {
-			return true, 1
-		}
+// closest describes how c relates to the nearest baseline page: the
+// highest similarity to any probe, and the aspect in which it differs
+// from the template it resembles most.
+func (b *baseline) closest(key string, c *Fingerprint) (float64, string) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	best, diff := 0.0, "refused"
+	for _, g := range b.applicable(key) {
 		for _, t := range g.templates {
+			if d := t.differs(c); diffRank[d] > diffRank[diff] {
+				diff = d
+			}
 			for _, p := range t.probes {
 				best = math.Max(best, similarity(c, p))
 			}
 		}
 	}
-	return false, best
+	return best, diff
+}
+
+// summaries lists what each global group returns, for display.
+func (b *baseline) summaries() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	var out []string
+	for _, g := range b.globals {
+		out = append(out, g.name+": "+g.summary())
+	}
+	return out
+}
+
+// learnRefusals records how the target fails for unknown hostnames when it
+// does not answer them at all. A group that was only ever rejected (reset,
+// TLS alert, empty reply) is enough; timeouts must be unanimous, because
+// one slow group is more likely a network hiccup.
+func (b *baseline) learnRefusals() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	timeouts, groups := 0, 0
+	var timeoutErr error
+	for _, g := range b.globals {
+		if g.key == keyDefault {
+			continue
+		}
+		groups++
+		if len(g.fps) > 0 || len(g.errs) == 0 {
+			continue
+		}
+		kind := errKind(g.errs[0])
+		for _, err := range g.errs[1:] {
+			if errKind(err) != kind {
+				kind = ""
+			}
+		}
+		switch kind {
+		case "reject":
+			b.refusal[kind] = g.errs[0]
+		case "timeout":
+			timeouts++
+			timeoutErr = g.errs[0]
+		}
+	}
+	if groups > 0 && timeouts == groups {
+		b.refusal["timeout"] = timeoutErr
+	}
+}
+
+// refuses reports whether err is how this target answers unknown hosts.
+func (b *baseline) refuses(err error) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.refusal[errKind(err)] != nil
+}
+
+// errKind classifies a request failure: "dial" (no TCP connection),
+// "timeout", "status" (429/5xx that would not go away) or "reject" (the
+// server closed, reset or refused the exchange).
+func errKind(err error) string {
+	var de *DialError
+	var se *StatusError
+	var ne net.Error
+	switch {
+	case errors.As(err, &de):
+		return "dial"
+	case errors.As(err, &se):
+		return "status"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	}
+	return "reject"
+}
+
+// siblingKey returns the key of the group whose random members are the
+// siblings of name: the parent domain, or a class for names without one.
+func siblingKey(name string) string {
+	if net.ParseIP(name) != nil {
+		return keyIP
+	}
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		return name[i+1:]
+	}
+	return keyBare
+}
+
+func groupName(key string) string {
+	switch key {
+	case keyDefault:
+		return "default"
+	case keyIP:
+		return "ip"
+	case keyBare:
+		return "bare"
+	}
+	return "*." + key
+}
+
+// randomSiblings returns n random hostnames of the group with this key.
+func randomSiblings(n int, key string) []string {
+	switch key {
+	case keyIP:
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("10.%d.%d.%d", 1+rand.IntN(254), rand.IntN(256), 1+rand.IntN(254))
+		}
+		return out
+	case keyBare:
+		return randomHosts(n, "")
+	}
+	return randomHosts(n, "."+key)
 }
 
 // intersect returns the common elements of two sorted slices.
