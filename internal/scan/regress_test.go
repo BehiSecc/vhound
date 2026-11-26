@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -82,5 +83,37 @@ func TestScanFollowsRedirectsOfHits(t *testing.T) {
 		if h.Host == "sso.corp.test" && h.Source != "redirect" {
 			t.Errorf("sso source = %q, want redirect", h.Source)
 		}
+	}
+}
+
+// The target is named by hostname and its own site is down (503). That is
+// one vhost's answer, not the server's steady answer for unknown names, so
+// a stray 503 on a baseline probe must still be waited out instead of
+// becoming part of the baseline.
+func TestScanHostnameTargetThatIsDownDoesNotTaintTheBaseline(t *testing.T) {
+	fastBackoff(t)
+	var unknown atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch h := hostOnly(r); {
+		case h == "localhost":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprint(w, "<title>503</title> upstream is down")
+		case h == "dev.localhost":
+			fmt.Fprint(w, "<title>Dev</title> dev tools")
+		case unknown.Add(1) == 3:
+			w.WriteHeader(http.StatusServiceUnavailable) // one stray answer
+		default:
+			fmt.Fprint(w, "default page")
+		}
+	}))
+	defer srv.Close()
+
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	c := run(t, Config{Words: []string{"dev", "www"}}, serverTarget(t, "http://localhost:"+port))
+	if got := c.hosts(); !slices.Equal(got, []string{"dev.localhost"}) {
+		t.Fatalf("hits %v", got)
+	}
+	if hasNote(c.infos[0].Baselines, "503") {
+		t.Errorf("a stray 503 became part of the baseline: %v", c.infos[0].Baselines)
 	}
 }

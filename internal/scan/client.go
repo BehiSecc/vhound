@@ -358,11 +358,23 @@ func (g *gate) release() { <-g.sem }
 // paused nor still spacing requests out. It returns the pacer epoch the
 // request belongs to; the caller releases the slot.
 //
-// A start is only claimed at the moment the request can go out. Requests
-// that have to wait hold neither a slot nor a place in a queue, so a
-// throttled target does not keep slots from the others, and a pause or
-// slow-down that begins while a request waits still applies to it.
+// A start is only claimed at the moment the request can go out, and a
+// waiting request holds no slot. So a throttled target does not keep slots
+// from the others, and a pause or slow-down that begins while a request
+// waits still applies to it.
+//
+// The requests of one target wait in line: only the one at the front
+// watches the clock, and the next takes over once that one has started.
+// If every waiting request woke up for every start, the cost would grow
+// with their number.
 func (c *client) admit(ctx context.Context) (int, error) {
+	front := c.pace.line()
+	select {
+	case front <- struct{}{}:
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	defer func() { <-front }()
 	for {
 		if err := c.gate.acquire(ctx); err != nil {
 			return 0, err
@@ -384,17 +396,26 @@ func (c *client) admit(ctx context.Context) (int, error) {
 	}
 }
 
+// How many intervals a rate may fall behind and still catch up. The global
+// rate is an average the user asked for, so a few late starts are made up
+// for. A target's pacer keeps requests apart for the server's sake, so it
+// never sends two closer together than it has to.
+const (
+	gateCatchUp  = 8
+	pacerCatchUp = 1
+)
+
 // cadence returns when the request after one that was due at due, and
 // starts now, may start. A request always starts a little after it was
 // due; counting from when it was due keeps the average rate at the one
-// asked for instead of letting that delay add up. After a gap longer than
-// the interval the count starts afresh, so idle time is not made up for
-// with a burst. Without an interval there is nothing to wait for.
-func cadence(due, now time.Time, interval time.Duration) time.Time {
+// asked for instead of letting that delay add up. Once more than catchUp
+// intervals behind, the count starts afresh, so idle time is not made up
+// for with a burst. Without an interval there is nothing to wait for.
+func cadence(due, now time.Time, interval time.Duration, catchUp int) time.Time {
 	if interval <= 0 {
 		return time.Time{}
 	}
-	if due.Before(now.Add(-interval)) {
+	if due.Before(now.Add(-time.Duration(catchUp) * interval)) {
 		due = now
 	}
 	return due.Add(interval)
@@ -422,12 +443,12 @@ func claim(g *gate, p *pacer) (epoch int, wait time.Duration, changed <-chan str
 		}
 		return 0, at.Sub(now), p.changed
 	}
-	g.next = cadence(g.next, now, g.interval)
+	g.next = cadence(g.next, now, g.interval, gateCatchUp)
 	due := p.next
 	if p.pausedUntil.After(due) {
 		due = p.pausedUntil
 	}
-	p.next = cadence(due, now, p.interval)
+	p.next = cadence(due, now, p.interval, pacerCatchUp)
 	p.last = now
 	p.recent[p.starts%len(p.recent)] = now
 	p.starts++
@@ -474,9 +495,23 @@ type pacer struct {
 	// requests waiting for them. Created on demand.
 	changed chan struct{}
 
+	// front is held by the one request that is waiting for the next
+	// start; the others queue up to take it. Created on demand.
+	front chan struct{}
+
 	last   time.Time    // latest request start
 	recent [8]time.Time // ring of request starts, to measure the rate
 	starts int
+}
+
+// line returns the channel requests queue on for their turn at the front.
+func (p *pacer) line() chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.front == nil {
+		p.front = make(chan struct{}, 1)
+	}
+	return p.front
 }
 
 // throttled records a 429/5xx answer that arrived at the given time for a

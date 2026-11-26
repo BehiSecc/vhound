@@ -294,7 +294,7 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 
 	// What the target answers for the name it was given, and the names it
 	// gives away.
-	self := s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
+	self := s.askSelf(ctx, c, ts, t)
 	if alt := s.otherScheme(ctx, t, self); alt != "" {
 		if t.Explicit {
 			notes = append(notes, fmt.Sprintf("the port seems to speak %s; try %s://%s", alt, alt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port))))
@@ -302,7 +302,7 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 			c.close()
 			t.Scheme = alt
 			c = newClient(t, &s.cfg.Options, s.dial, s.gate, &s.stats.Requests)
-			self = s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
+			self = s.askSelf(ctx, c, ts, t)
 			notes = append(notes, "the port speaks "+alt+"; scanning it as "+alt)
 		}
 	}
@@ -499,6 +499,26 @@ func (s *scanner) otherScheme(ctx context.Context, t target.Target, def []probe)
 		return "https"
 	}
 	return ""
+}
+
+// askSelf requests the target by the name it was given, twice. For an IP
+// target that is a baseline probe like any other. A hostname is a real
+// vhost: its answer is only looked at, and a 5xx from it says nothing
+// about what unknown names get.
+func (s *scanner) askSelf(ctx context.Context, c *client, ts *targetState, t target.Target) []probe {
+	hosts := []string{t.Host, t.Host}
+	if t.IsIP() {
+		return s.probes(ctx, c, ts, nil, keyDefault, hosts)
+	}
+	out := make([]probe, 0, len(hosts))
+	for _, h := range hosts {
+		if ctx.Err() != nil {
+			break
+		}
+		resp, err := c.DoRetry(ctx, h)
+		out = append(out, probe{host: h, resp: resp, err: err})
+	}
+	return out
 }
 
 // probes requests each host, one after another: a burst of requests at
