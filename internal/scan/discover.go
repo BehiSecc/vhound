@@ -167,10 +167,13 @@ func underAny(name string, domains []string) bool {
 var urlHostRe = regexp.MustCompile(`(?i)(?:https?:|["'(=])//([a-z0-9][a-z0-9_.-]*\.[a-z][a-z0-9-]+)`)
 
 // harvest returns hostnames a response gives away. Strong names come from
-// places that describe the site itself (cookie domains, allowed origins);
-// weak ones are any URL in the body or in policy headers, which often
-// point at third parties.
+// places that describe the site itself (where it redirects to, cookie
+// domains, allowed origins); weak ones are any URL in the body or in
+// policy headers, which often point at third parties.
 func harvest(r *Response) (strong, weak []Found) {
+	if h := locationHost(r.Header.Get("Location")); h != "" {
+		strong = append(strong, Found{Name: h, Source: "redirect"})
+	}
 	for _, c := range r.Header.Values("Set-Cookie") {
 		for _, attr := range strings.Split(c, ";") {
 			k, v, _ := strings.Cut(strings.TrimSpace(attr), "=")

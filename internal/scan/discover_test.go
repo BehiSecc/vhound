@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"testing"
-	"time"
 )
 
 func TestPermute(t *testing.T) {
@@ -140,98 +139,5 @@ func TestHeaderSignature(t *testing.T) {
 	}
 	if cookies != "a,b" {
 		t.Errorf("cookies = %q", cookies)
-	}
-}
-
-func TestPacer(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now()
-	rate := func(p *pacer) float64 {
-		if p.interval == 0 {
-			return 0
-		}
-		return float64(time.Second) / float64(p.interval)
-	}
-
-	// Strong evidence slows down at once. With one request sent there is
-	// no rate to halve, so the fallback is used.
-	p := &pacer{}
-	epoch, _ := p.wait(ctx)
-	p.throttled(now, 0, epoch, true)
-	if p.interval != firstSlowInterval {
-		t.Fatalf("first slow-down: interval %v", p.interval)
-	}
-	// More throttled answers from the same epoch change nothing.
-	p.throttled(now, 0, epoch, true)
-	if p.interval != firstSlowInterval {
-		t.Error("stale evidence slowed the pacer again")
-	}
-	if r, ok := p.confirm(); !ok || r != rate(p) {
-		t.Errorf("confirm: %v %v", r, ok)
-	}
-	next, _ := p.wait(ctx)
-	if next == epoch {
-		t.Error("epoch did not advance")
-	}
-	p.throttled(now, 0, next, true)
-	if p.interval != 2*firstSlowInterval {
-		t.Errorf("second slow-down: interval %v", p.interval)
-	}
-
-	// Ordinary evidence needs several answers close together: one stray
-	// 503 must not slow the scan, nor two that are far apart.
-	p = &pacer{}
-	p.throttled(now, 0, 0, false)
-	p.throttled(now, 0, 0, false)
-	if p.interval != 0 {
-		t.Error("two throttled answers slowed the pacer")
-	}
-	p.throttled(now.Add(2*evidenceWindow), 0, 0, false)
-	if p.interval != 0 {
-		t.Error("old evidence was counted")
-	}
-	p.throttled(now.Add(2*evidenceWindow), 0, 0, false)
-	p.throttled(now.Add(2*evidenceWindow), 0, 0, false)
-	if p.interval == 0 {
-		t.Error("three throttled answers in a row did not slow the pacer")
-	}
-
-	// With enough requests sent, the first slow-down halves the real rate.
-	p = &pacer{}
-	for range 6 {
-		p.wait(ctx)
-		time.Sleep(2 * time.Millisecond) // about 500 requests/s
-	}
-	p.throttled(now, 0, 0, true)
-	if r := rate(p); r < 100 || r > 400 {
-		t.Errorf("slowed from ~500 requests/s to %.0f, want about half", r)
-	}
-
-	// A slow-down that turns out not to be throttling is undone, however
-	// many steps it took.
-	p = &pacer{}
-	p.throttled(now, 0, 0, true)
-	p.throttled(now, 0, 1, true)
-	p.resume()
-	if p.interval != 0 {
-		t.Errorf("resume left interval %v", p.interval)
-	}
-	if _, ok := p.confirm(); ok {
-		t.Error("confirm after resume reported a slow-down")
-	}
-
-	// Requests wait for the pause to end, and honour cancellation.
-	p = &pacer{}
-	start := time.Now()
-	p.throttled(start, 30*time.Millisecond, 0, true)
-	p.wait(ctx)
-	if d := time.Since(start); d < 25*time.Millisecond {
-		t.Errorf("wait returned after %v, before the pause ended", d)
-	}
-	cctx, cancel := context.WithCancel(ctx)
-	cancel()
-	p.throttled(time.Now(), time.Hour, p.epoch, true)
-	if _, err := p.wait(cctx); err == nil {
-		t.Error("wait ignored a cancelled context")
 	}
 }

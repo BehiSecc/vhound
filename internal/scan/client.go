@@ -247,13 +247,8 @@ func (c *client) hostHeader(vhost string) string {
 
 // Do requests the configured path once with Host (and SNI) set to vhost.
 func (c *client) Do(ctx context.Context, vhost string) (*Response, error) {
-	// Wait out any back-off before taking a slot, so a throttled target
-	// does not hold slots the other targets could use.
-	epoch, err := c.pace.wait(ctx)
+	epoch, err := c.admit(ctx)
 	if err != nil {
-		return nil, err
-	}
-	if err := c.gate.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer c.gate.release()
@@ -326,10 +321,14 @@ func unwrapURLError(err error) error {
 	return err
 }
 
-// gate bounds concurrent requests and paces them to a rate.
+// gate bounds concurrent requests across all targets and holds the global
+// request rate (-rate).
 type gate struct {
-	sem  chan struct{}
-	tick *time.Ticker
+	sem chan struct{}
+
+	mu       sync.Mutex
+	interval time.Duration // spacing for -rate; 0 = unlimited
+	next     time.Time     // earliest start of the next request
 }
 
 func newGate(concurrency, rate int) *gate {
@@ -338,7 +337,7 @@ func newGate(concurrency, rate int) *gate {
 	}
 	g := &gate{sem: make(chan struct{}, concurrency)}
 	if rate > 0 {
-		g.tick = time.NewTicker(max(time.Second/time.Duration(rate), time.Microsecond))
+		g.interval = time.Second / time.Duration(rate)
 	}
 	return g
 }
@@ -346,22 +345,6 @@ func newGate(concurrency, rate int) *gate {
 func (g *gate) acquire(ctx context.Context) error {
 	select {
 	case g.sem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if err := g.wait(ctx); err != nil {
-		<-g.sem
-		return err
-	}
-	return nil
-}
-
-func (g *gate) wait(ctx context.Context) error {
-	if g.tick == nil {
-		return nil
-	}
-	select {
-	case <-g.tick.C:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -370,10 +353,85 @@ func (g *gate) wait(ctx context.Context) error {
 
 func (g *gate) release() { <-g.sem }
 
-func (g *gate) stop() {
-	if g.tick != nil {
-		g.tick.Stop()
+// admit blocks until a request to the target may start: a concurrency slot
+// is free, the global rate allows it, and the target's pacer is neither
+// paused nor still spacing requests out. It returns the pacer epoch the
+// request belongs to; the caller releases the slot.
+//
+// A start is only claimed at the moment the request can go out. Requests
+// that have to wait hold neither a slot nor a place in a queue, so a
+// throttled target does not keep slots from the others, and a pause or
+// slow-down that begins while a request waits still applies to it.
+func (c *client) admit(ctx context.Context) (int, error) {
+	for {
+		if err := c.gate.acquire(ctx); err != nil {
+			return 0, err
+		}
+		epoch, wait, changed := claim(c.gate, c.pace)
+		if wait <= 0 {
+			return epoch, nil
+		}
+		c.gate.release()
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-changed: // the pacer's deadlines moved earlier
+			t.Stop()
+		case <-ctx.Done():
+			t.Stop()
+			return 0, ctx.Err()
+		}
 	}
+}
+
+// cadence returns when the request after one that was due at due, and
+// starts now, may start. A request always starts a little after it was
+// due; counting from when it was due keeps the average rate at the one
+// asked for instead of letting that delay add up. After a gap longer than
+// the interval the count starts afresh, so idle time is not made up for
+// with a burst. Without an interval there is nothing to wait for.
+func cadence(due, now time.Time, interval time.Duration) time.Time {
+	if interval <= 0 {
+		return time.Time{}
+	}
+	if due.Before(now.Add(-interval)) {
+		due = now
+	}
+	return due.Add(interval)
+}
+
+// claim takes the next request start if both the global rate and the
+// target's pacer allow one now. Otherwise it returns how long to wait, and
+// a channel that is closed when the pacer's deadlines move earlier.
+func claim(g *gate, p *pacer) (epoch int, wait time.Duration, changed <-chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	at := g.next
+	if p.next.After(at) {
+		at = p.next
+	}
+	if p.pausedUntil.After(at) {
+		at = p.pausedUntil
+	}
+	if at.After(now) {
+		if p.changed == nil {
+			p.changed = make(chan struct{})
+		}
+		return 0, at.Sub(now), p.changed
+	}
+	g.next = cadence(g.next, now, g.interval)
+	due := p.next
+	if p.pausedUntil.After(due) {
+		due = p.pausedUntil
+	}
+	p.next = cadence(due, now, p.interval)
+	p.last = now
+	p.recent[p.starts%len(p.recent)] = now
+	p.starts++
+	return p.epoch, 0, nil
 }
 
 // Limits of the request spacing a pacer chooses when a target asks the
@@ -396,6 +454,10 @@ const (
 // pacer slows requests to one target after it signals overload (429/5xx).
 // It is separate from the global gate so that one rate-limited target does
 // not hold back the others.
+//
+// Requests claim their start through client.admit, at the moment they go
+// out. The epoch a request carries is therefore the one it was really sent
+// in, and next and pausedUntil apply to every request not yet sent.
 type pacer struct {
 	mu          sync.Mutex
 	interval    time.Duration // 0 = no extra pacing
@@ -404,44 +466,17 @@ type pacer struct {
 	epoch       int           // bumped on every slow-down
 	pending     bool          // the latest slow-downs are not confirmed yet
 	saved       time.Duration // interval before the unconfirmed slow-downs
+	savedPause  time.Time     // pausedUntil before the unconfirmed slow-downs
 	evidence    int           // throttled answers in the current epoch
 	evidenceAt  time.Time     // when the first of them arrived
 
-	last   time.Time    // latest scheduled start
-	recent [8]time.Time // ring of scheduled starts, to measure the rate
-	starts int
-}
+	// changed is closed when next or pausedUntil move earlier, to wake the
+	// requests waiting for them. Created on demand.
+	changed chan struct{}
 
-// wait blocks until the next request may start and returns the epoch it
-// belongs to.
-func (p *pacer) wait(ctx context.Context) (int, error) {
-	p.mu.Lock()
-	now := time.Now()
-	at := now
-	if p.next.After(at) {
-		at = p.next
-	}
-	if p.pausedUntil.After(at) {
-		at = p.pausedUntil
-	}
-	if p.interval > 0 {
-		p.next = at.Add(p.interval)
-	}
-	p.last = at
-	p.recent[p.starts%len(p.recent)] = at
-	p.starts++
-	epoch := p.epoch
-	p.mu.Unlock()
-	if d := at.Sub(now); d > 0 {
-		t := time.NewTimer(d)
-		defer t.Stop()
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		}
-	}
-	return epoch, nil
+	last   time.Time    // latest request start
+	recent [8]time.Time // ring of request starts, to measure the rate
+	starts int
 }
 
 // throttled records a 429/5xx answer that arrived at the given time for a
@@ -468,11 +503,11 @@ func (p *pacer) throttled(at time.Time, delay time.Duration, epoch int, strong b
 	}
 	p.evidence = 0
 	p.epoch++
+	if !p.pending {
+		p.pending, p.saved, p.savedPause = true, p.interval, p.pausedUntil
+	}
 	if until := at.Add(delay); until.After(p.pausedUntil) {
 		p.pausedUntil = until
-	}
-	if !p.pending {
-		p.pending, p.saved = true, p.interval
 	}
 	switch {
 	case p.interval > 0:
@@ -502,12 +537,22 @@ func (p *pacer) confirm() (float64, bool) {
 }
 
 // resume undoes the provisional slow-down: the answer turned out to be the
-// steady one of that host or of the server, not throttling.
+// steady one of that host or of the server, not throttling. The pause and
+// the spacing it brought are lifted too, and waiting requests are woken.
 func (p *pacer) resume() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.pending {
-		p.pending, p.interval = false, p.saved
+	if !p.pending {
+		return
+	}
+	p.pending, p.interval, p.pausedUntil = false, p.saved, p.savedPause
+	p.next = time.Time{}
+	if p.interval > 0 {
+		p.next = p.last.Add(p.interval)
+	}
+	if p.changed != nil {
+		close(p.changed)
+		p.changed = nil
 	}
 }
 

@@ -202,21 +202,49 @@ type baseline struct {
 	globals []*group
 	byKey   map[string]*group
 	bases   []string
+	// defaultHost is the Host value the default group was built with: the
+	// target's address. Empty when there is no default group.
+	defaultHost string
 }
 
 func newBaseline(bases []string) *baseline {
 	return &baseline{byKey: map[string]*group{}, bases: bases}
 }
 
-// prints fingerprints r as a request for host: once with the host masked
-// and, for dotted names, once without, because a page can mention the
-// name on its own (a link to www.example.com on www.example.com).
-func (b *baseline) prints(r *Response, host string) []*Fingerprint {
-	out := []*Fingerprint{fingerprint(r, maskSet(host, b.bases))}
-	if strings.Contains(host, ".") {
-		out = append(out, fingerprint(r, maskSet("", b.bases)))
+// judge fingerprints r as the answer to a request for host and reports
+// whether it looks like a page for hostnames that do not exist. The host
+// is masked first. Only when that matches nothing, and the name is dotted,
+// is the response fingerprinted again without masking it, because a page
+// can mention the name on its own (a link to www.example.com on
+// www.example.com). Nearly every candidate matches at once, so the second
+// fingerprint is rarely computed. It returns the fingerprints it computed,
+// the masked one first.
+func (b *baseline) judge(key string, r *Response, host string) ([]*Fingerprint, bool) {
+	fps := []*Fingerprint{fingerprint(r, maskSet(host, b.bases))}
+	if b.match(key, fps[0]) {
+		return fps, true
 	}
-	return out
+	if strings.Contains(host, ".") {
+		fps = append(fps, fingerprint(r, maskSet("", b.bases)))
+		if b.match(key, fps[1]) {
+			return fps, true
+		}
+	}
+	return fps, false
+}
+
+// control returns a hostname unrelated to key, and its own key: a request
+// for it shows whether the server as a whole is in trouble. It is a random
+// name under an unrelated domain, or, when key is that group itself, the
+// target's own address.
+func (b *baseline) control(key string) (host, ckey string) {
+	switch {
+	case key != keyUnknown:
+		return randomSiblings(1, keyUnknown)[0], keyUnknown
+	case b.defaultHost != "":
+		return b.defaultHost, keyDefault
+	}
+	return randomSiblings(1, keyBare)[0], keyBare
 }
 
 // addGroup registers a group built from setup probes.

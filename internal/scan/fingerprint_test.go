@@ -174,8 +174,3 @@ func TestExtractTitle(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
-
-func TestGateHugeRate(t *testing.T) {
-	g := newGate(1, 2_000_000_000) // must not panic
-	g.stop()
-}

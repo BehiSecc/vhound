@@ -152,7 +152,6 @@ func Run(ctx context.Context, cfg Config, targets []target.Target, hooks Hooks, 
 		return err
 	}
 	g := newGate(cfg.Concurrency, cfg.Rate)
-	defer g.stop()
 	s := &scanner{cfg: cfg, dial: dial, gate: g, hooks: hooks, stats: stats, resolved: map[string]int{}}
 	if len(cfg.Words) > 0 {
 		s.list = wordlist.Compile(cfg.Words)
@@ -293,16 +292,17 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 		notes = append(notes, fmt.Sprintf("%s has %d addresses; scanning %s only", t.Host, n, t.IP))
 	}
 
-	// What the server returns for its own address, and names it gives away.
-	def := s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
-	if alt := s.otherScheme(ctx, t, def); alt != "" {
+	// What the target answers for the name it was given, and the names it
+	// gives away.
+	self := s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
+	if alt := s.otherScheme(ctx, t, self); alt != "" {
 		if t.Explicit {
 			notes = append(notes, fmt.Sprintf("the port seems to speak %s; try %s://%s", alt, alt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port))))
 		} else {
 			c.close()
 			t.Scheme = alt
 			c = newClient(t, &s.cfg.Options, s.dial, s.gate, &s.stats.Requests)
-			def = s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
+			self = s.probes(ctx, c, ts, nil, keyDefault, []string{t.Host, t.Host})
 			notes = append(notes, "the port speaks "+alt+"; scanning it as "+alt)
 		}
 	}
@@ -310,7 +310,7 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 
 	var found []Found
 	if s.cfg.Discovery {
-		found = s.discover(ctx, t, def)
+		found = s.discover(ctx, t, self)
 	}
 	domains := s.cfg.Domains
 	switch {
@@ -323,8 +323,26 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 	}
 	found = keepOwn(found, domains)
 
+	// The default group is what the server answers for its own address: a
+	// request that names no vhost. For an IP target that is the probe
+	// above. A hostname target names a real vhost, and its page is not
+	// what unknown names get (other vhosts may share its redirect or login
+	// page), so the address it was pinned to is asked instead.
 	bl := newBaseline(domains)
-	bl.addGroup("default", keyDefault, true, def)
+	def, defHost := self, t.Host
+	if !t.IsIP() {
+		def, defHost = nil, t.IP
+		if t.IP != "" {
+			def = s.probes(ctx, c, ts, nil, keyDefault, []string{t.IP, t.IP})
+			if s.cfg.Discovery {
+				found = appendFound(found, redirectsFound(def, t)...)
+			}
+		}
+	}
+	if len(def) > 0 {
+		bl.addGroup("default", keyDefault, true, def)
+		bl.defaultHost = defHost
+	}
 	for _, d := range domains {
 		ps := s.probes(ctx, c, ts, nil, d, randomSiblings(probesPerGroup, d))
 		bl.addGroup("*."+d, d, true, ps)
@@ -343,9 +361,9 @@ func (s *scanner) scanTarget(parent context.Context, t target.Target) {
 	if ctx.Err() != nil {
 		return
 	}
-	// The target's own address answered: it can serve as the canary until
-	// a real vhost is found.
-	if slices.ContainsFunc(def, func(p probe) bool { return p.err == nil }) {
+	// The target answered for the name it was given: that name can serve
+	// as the canary until a vhost is found.
+	if slices.ContainsFunc(self, func(p probe) bool { return p.err == nil }) {
 		ts.canary = t.Host
 	}
 
@@ -516,6 +534,14 @@ func (s *scanner) probeOne(ctx context.Context, c *client, ts *targetState, bl *
 		}
 		return ts.isSteady(key, status) || bl.knows(key, status)
 	}
+	// Siblings of a would-be hit below some parent: a 5xx here is most
+	// likely how that whole subtree answers (a wildcard whose backend is
+	// down). That can be told at once, without first waiting as if the
+	// server were throttling.
+	if bl != nil && transient(resp.Status) && !known(resp.Status) && !bl.isGlobal(key) && s.answersSo(ctx, c, bl, key, host) {
+		ts.setSteady(key, resp.Status)
+		return probe{host: host, resp: resp}
+	}
 	waited, mine := false, false
 	for try := 0; try < 2 && transient(resp.Status) && !known(resp.Status); try++ {
 		// Baseline probes go out one at a time, far slower than the scan
@@ -581,10 +607,7 @@ func (s *scanner) answersSo(ctx context.Context, c *client, bl *baseline, key, h
 // gets a 429/5xx answer the target is not known for. That tells a server
 // in trouble from a host, or a whole subtree, that simply answers so.
 func (s *scanner) serverWide(ctx context.Context, c *client, bl *baseline, key string) bool {
-	host, ckey := randomSiblings(1, keyUnknown)[0], keyUnknown
-	if key == keyUnknown {
-		host, ckey = c.t.Host, keyDefault
-	}
+	host, ckey := bl.control(key)
 	r, err := c.Do(ctx, host)
 	if err != nil {
 		// Refused the way such names always are: the server is fine. Any
@@ -604,10 +627,9 @@ func (s *scanner) slowed(c *client, ts *targetState) {
 	}
 }
 
-func (s *scanner) discover(ctx context.Context, t target.Target, def []probe) []Found {
+func (s *scanner) discover(ctx context.Context, t target.Target, self []probe) []Found {
 	var found []Found
-	found = appendFound(found, redirectsFound(def, t)...)
-	for _, p := range def {
+	for _, p := range self {
 		if p.resp == nil {
 			continue
 		}
@@ -780,13 +802,9 @@ func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *target
 	}
 	ts.failures.Store(0)
 	ts.giveUps.Store(0)
-	fps := bl.prints(resp, cd.name)
-	if s.cfg.FilterCodes[fps[0].Status] || s.cfg.FilterSizes[fps[0].Length] {
-		s.stats.Filtered.Add(1)
-		return
-	}
 	key := siblingKey(cd.name)
-	if bl.match(key, fps...) {
+	fps, known := bl.judge(key, resp, cd.name)
+	if known || s.cfg.FilterCodes[fps[0].Status] || s.cfg.FilterSizes[fps[0].Length] {
 		s.stats.Filtered.Add(1)
 		return
 	}
@@ -861,7 +879,8 @@ func (s *scanner) checkAlive(ctx context.Context, c *client, ts *targetState) {
 // special (the default page changed over time, the server started
 // blocking, or the candidate's parent is a wildcard), and the baseline
 // learns that answer. Otherwise the candidate is asked once more, to rule
-// out a one-off answer, and reported.
+// out a one-off answer, and reported. A parent seen for the first time is
+// also checked for a catch-all of its own, which is reported once.
 func (s *scanner) confirm(ctx context.Context, c *client, bl *baseline, ts *targetState, cd candidate, key string, resp *Response, fps []*Fingerprint) (*Response, *Fingerprint, bool) {
 	g := bl.groupFor(key)
 	g.refresh.Lock()
@@ -874,18 +893,24 @@ func (s *scanner) confirm(ctx context.Context, c *client, bl *baseline, ts *targ
 	if ctx.Err() != nil {
 		return nil, nil, false
 	}
-	if len(fresh) > 0 && bl.match(key, fps...) {
-		if isNew {
-			s.wildcard(ctx, c, bl, ts, g, fresh)
+	if isNew && len(fresh) > 0 {
+		// First look at this parent. If it has a catch-all of its own, that
+		// is a finding whether or not this candidate is part of it: the
+		// candidate may be a real vhost below a wildcard.
+		s.wildcard(ctx, c, bl, ts, g, fresh)
+		if ctx.Err() != nil {
+			return nil, nil, false
 		}
+	}
+	if len(fresh) > 0 && bl.match(key, fps...) {
 		return nil, nil, false
 	}
 	again, err := s.fetch(ctx, c, bl, ts, cd.name)
 	if err != nil {
 		return resp, fps[0], ctx.Err() == nil // it did answer differently once
 	}
-	fps = bl.prints(again, cd.name)
-	if bl.match(key, fps...) {
+	fps, known := bl.judge(key, again, cd.name)
+	if known {
 		return nil, nil, false
 	}
 	return again, fps[0], true
@@ -997,8 +1022,8 @@ func (s *scanner) emit(c *client, bl *baseline, ts *targetState, cd candidate, k
 	}
 }
 
-// learn queues names a hit gives away: its certificate, links and cookie
-// domains, and the environment twins of its own name.
+// learn queues names a hit gives away: its certificate, redirect target,
+// links and cookie domains, and the environment twins of its own name.
 func (s *scanner) learn(bl *baseline, ts *targetState, name string, resp *Response) {
 	if resp.Cert != nil {
 		for _, n := range append([]string{resp.Cert.Subject.CommonName}, resp.Cert.DNSNames...) {
