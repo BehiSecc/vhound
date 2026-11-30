@@ -58,6 +58,64 @@ func TestScanWildcardReportedAfterARealVhostBelowIt(t *testing.T) {
 	}
 }
 
+// -fc and -fs hold for wildcards too: *.apps answers 404 and -fc 404 is set.
+func TestScanFiltersApplyToWildcards(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch h := hostOnly(r); {
+		case h == "api.apps.corp.test":
+			fmt.Fprint(w, "<title>API</title> reference and changelog")
+		case strings.HasSuffix(h, ".apps.corp.test"):
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, "<title>No app</title> no such app")
+		default:
+			fmt.Fprint(w, "default page")
+		}
+	}))
+	defer srv.Close()
+
+	c := run(t, Config{
+		Words:       []string{"api.apps", "www"},
+		Domains:     []string{"corp.test"},
+		Concurrency: 1,
+		FilterCodes: map[int]bool{404: true},
+	}, serverTarget(t, srv.URL))
+	if got, want := c.hosts(), []string{"api.apps.corp.test"}; !slices.Equal(got, want) {
+		t.Fatalf("hits %v, want %v", got, want)
+	}
+}
+
+// -fs judges the answer that is reported: here the confirming request,
+// which is longer than the first answer.
+func TestScanFiltersApplyToConfirmedAnswer(t *testing.T) {
+	var devHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostOnly(r) != "dev.corp.test" {
+			fmt.Fprint(w, "default page")
+			return
+		}
+		if devHits.Add(1) == 1 {
+			fmt.Fprint(w, "<title>Dev</title> dev")
+			return
+		}
+		fmt.Fprint(w, "<title>Dev</title> dev tools")
+	}))
+	defer srv.Close()
+
+	long := len("<title>Dev</title> dev tools")
+	c := run(t, Config{
+		Words:       []string{"dev", "www"},
+		Domains:     []string{"corp.test"},
+		Concurrency: 1,
+		FilterSizes: map[int]bool{long: true},
+	}, serverTarget(t, srv.URL))
+	if devHits.Load() < 2 {
+		t.Fatalf("dev.corp.test was requested %d times, want a confirming request", devHits.Load())
+	}
+	if got := c.hosts(); len(got) != 0 {
+		t.Fatalf("hits %v, want none: the reported answer is %d bytes, filtered by -fs", got, long)
+	}
+}
+
 // A hit redirects to another vhost that no wordlist entry names.
 func TestScanFollowsRedirectsOfHits(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

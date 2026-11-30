@@ -824,7 +824,7 @@ func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *target
 	ts.giveUps.Store(0)
 	key := siblingKey(cd.name)
 	fps, known := bl.judge(key, resp, cd.name)
-	if known || s.cfg.FilterCodes[fps[0].Status] || s.cfg.FilterSizes[fps[0].Length] {
+	if known || s.filtered(fps[0]) {
 		s.stats.Filtered.Add(1)
 		return
 	}
@@ -836,6 +836,11 @@ func (s *scanner) check(ctx context.Context, c *client, bl *baseline, ts *target
 		return
 	}
 	s.report(c, bl, ts, cd, key, resp, fp)
+}
+
+// filtered reports whether -fc or -fs hides a response.
+func (s *scanner) filtered(fp *Fingerprint) bool {
+	return s.cfg.FilterCodes[fp.Status] || s.cfg.FilterSizes[fp.Length]
 }
 
 // fail accounts for a candidate that could not be fetched.
@@ -997,12 +1002,18 @@ func (s *scanner) wildcard(ctx context.Context, c *client, bl *baseline, ts *tar
 		}
 		top = pg
 	}
-	if name := "*." + top.key; ts.markHit(name) {
+	if name := "*." + top.key; !s.filtered(fresh[0]) && ts.markHit(name) {
 		s.emit(c, bl, ts, candidate{name, "wildcard"}, keyDefault, fresh[0])
 	}
 }
 
 func (s *scanner) report(c *client, bl *baseline, ts *targetState, cd candidate, key string, resp *Response, fp *Fingerprint) {
+	// fp may come from the confirming request, which can differ from the
+	// first answer check filtered.
+	if s.filtered(fp) {
+		s.stats.Filtered.Add(1)
+		return
+	}
 	if !ts.markHit(cd.name) {
 		return
 	}
