@@ -165,4 +165,9 @@ func TestFormatHit(t *testing.T) {
 	if !strings.HasSuffix(got, "http://10.0.0.5:80  (headers differ)") {
 		t.Errorf("header-only hit: %q", got)
 	}
+	long := "https://idp.example/sso?req=" + strings.Repeat("x", 5000)
+	got = formatHit(scan.Result{Host: "sso.corp.htb", Status: 302, Location: long, Target: "http://10.0.0.5:80", Source: "wordlist"}, false)
+	if !strings.Contains(got, "→ "+long[:200]+"…  http://10.0.0.5:80") {
+		t.Errorf("long redirect not shortened: %d bytes", len(got))
+	}
 }

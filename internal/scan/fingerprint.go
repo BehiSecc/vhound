@@ -120,7 +120,7 @@ func fingerprint(r *Response, masks []string) *Fingerprint {
 		Hash:        hash64(norm),
 		RawTitle:    sanitize(extractTitle(r.Body)),
 		RawLocation: sanitize(r.Header.Get("Location")),
-		Server:      sanitize(r.Header.Get("Server")),
+		Server:      Truncate(sanitize(r.Header.Get("Server")), 100),
 		shingles:    shingles(norm),
 	}
 	if fp.Length < len(r.Body) {
@@ -267,11 +267,15 @@ func extractTitle(body []byte) string {
 	if m == nil {
 		return ""
 	}
-	t := strings.Join(strings.Fields(html.UnescapeString(string(m[1]))), " ")
-	if utf8.RuneCountInString(t) > 100 {
-		t = string([]rune(t)[:100]) + "…"
+	return Truncate(strings.Join(strings.Fields(html.UnescapeString(string(m[1]))), " "), 100)
+}
+
+// Truncate shortens s to at most n runes, marking a cut with "…".
+func Truncate(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
 	}
-	return t
+	return string([]rune(s)[:n]) + "…"
 }
 
 // FormatSize renders a byte count as 0B, 512B, 4.1KB, 2.0MB.

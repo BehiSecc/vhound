@@ -11,8 +11,13 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/BehiSecc/vhound/internal/target"
 )
 
 // vhostServer serves a distinct page only for dev.corp.test.
@@ -157,5 +162,32 @@ func TestHostHeader(t *testing.T) {
 		if got := c.hostHeader(tt.vhost); got != tt.want {
 			t.Errorf("%s:%d host-port %d: got %q, want %q", tt.scheme, tt.port, tt.hostPort, got, tt.want)
 		}
+	}
+}
+
+func TestResponseHeadersAreCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hostOnly(r) == "big.x" {
+			w.Header().Set("Server", strings.Repeat("a", maxHeaderBytes))
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	ts, err := target.Parse(srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &Options{Timeout: 5 * time.Second, Path: "/"}
+	dial, err := newDialer(opts.Timeout, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newClient(ts[0], opts, dial, newGate(1, 0), new(atomic.Int64))
+	defer c.close()
+	if _, err := c.Do(t.Context(), "small.x"); err != nil {
+		t.Fatalf("normal response failed: %v", err)
+	}
+	if _, err := c.Do(t.Context(), "big.x"); err == nil {
+		t.Error("response with oversized headers was accepted")
 	}
 }

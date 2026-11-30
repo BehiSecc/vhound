@@ -173,7 +173,8 @@ func formatHit(r scan.Result, c bool) string {
 	}
 	detail := r.Title
 	if r.Location != "" {
-		detail = "→ " + r.Location
+		// JSON keeps the full URL; one long redirect should not flood a line.
+		detail = "→ " + scan.Truncate(r.Location, 200)
 	}
 	if detail != "" {
 		detail = "  " + detail

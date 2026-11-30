@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func resp(status int, body string) *Response {
@@ -157,6 +158,14 @@ func TestSanitize(t *testing.T) {
 	f := fingerprint(resp(200, "<title>&#27;[2Jowned\u202e</title>"), nil)
 	if f.RawTitle != "[2Jowned" {
 		t.Errorf("title %q still has control characters", f.RawTitle)
+	}
+}
+
+func TestServerIsTruncated(t *testing.T) {
+	r := resp(200, "")
+	r.Header.Set("Server", strings.Repeat("é", 500))
+	if got := fingerprint(r, nil).Server; got != strings.Repeat("é", 100)+"…" {
+		t.Errorf("server kept %d runes", utf8.RuneCountInString(got))
 	}
 }
 

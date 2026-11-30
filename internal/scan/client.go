@@ -29,6 +29,10 @@ const DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 // SNINone as Options.SNI sends no SNI at all.
 const SNINone = "none"
 
+// maxHeaderBytes caps the response headers read, as browsers do, so a
+// hostile target cannot make every response cost megabytes.
+const maxHeaderBytes = 256 << 10
+
 // Response is the part of an HTTP response vhound compares.
 type Response struct {
 	Status int
@@ -189,14 +193,15 @@ func newClient(t target.Target, opts *Options, dial dialFunc, g *gate, reqs *ato
 	c.tr = &http.Transport{
 		// Every connection goes to the target, whatever the URL host is.
 		// For HTTPS the URL host is the vhost, so Go sets SNI to it.
-		DialContext:           func(ctx context.Context, _, _ string) (net.Conn, error) { return dialTarget(ctx) },
-		TLSClientConfig:       tlsConfig(""),
-		TLSHandshakeTimeout:   opts.Timeout,
-		ResponseHeaderTimeout: opts.Timeout,
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   64,
-		IdleConnTimeout:       30 * time.Second,
-		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1 only
+		DialContext:            func(ctx context.Context, _, _ string) (net.Conn, error) { return dialTarget(ctx) },
+		TLSClientConfig:        tlsConfig(""),
+		TLSHandshakeTimeout:    opts.Timeout,
+		ResponseHeaderTimeout:  opts.Timeout,
+		MaxResponseHeaderBytes: maxHeaderBytes,
+		MaxIdleConns:           256,
+		MaxIdleConnsPerHost:    64,
+		IdleConnTimeout:        30 * time.Second,
+		TLSNextProto:           map[string]func(string, *tls.Conn) http.RoundTripper{}, // HTTP/1.1 only
 		// With one SNI per vhost a connection is never reused, so close it
 		// instead of leaving hundreds idle on the target.
 		DisableKeepAlives: https && !c.fixedSNI,
