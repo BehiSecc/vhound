@@ -1,16 +1,14 @@
 # vhound
 
-vhound finds virtual hosts on web servers. It sends candidate names as the Host header (and as TLS SNI on HTTPS) to a server and reports the names that answer differently from hostnames that cannot exist. Catch-all pages, wildcard vhosts, pages that echo the Host header and pages with random tokens or timestamps stay quiet.
+vhound finds virtual hosts. It sends candidate names as the Host header (and TLS SNI) and reports those that answer differently from names that cannot exist, so catch-alls, wildcards and pages with random tokens stay quiet.
 
-It is a modern replacement for [VHostScan](https://github.com/codingo/VHostScan): concurrent, a single static binary, and accurate on servers where VHostScan reports every word in the list.
+A fast, single-binary replacement for [VHostScan](https://github.com/codingo/VHostScan), without its false positives.
 
 ## Installation
 
 ```sh
 go install github.com/BehiSecc/vhound/cmd/vhound@latest
 ```
-
-Or from a checkout: `go build -o vhound ./cmd/vhound`. Building needs Go 1.26 or newer; older toolchains download it on their own.
 
 ## Usage
 
