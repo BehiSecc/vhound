@@ -154,7 +154,7 @@ func TestTemplateRedirectWithToken(t *testing.T) {
 }
 
 func TestSanitize(t *testing.T) {
-	f := fingerprint(resp(200, "<title>&#27;[2Jowned‮</title>"), nil)
+	f := fingerprint(resp(200, "<title>&#27;[2Jowned\u202e</title>"), nil)
 	if f.RawTitle != "[2Jowned" {
 		t.Errorf("title %q still has control characters", f.RawTitle)
 	}
