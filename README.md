@@ -2,7 +2,7 @@
 
 vhound finds virtual hosts. It sends candidate names as the Host header (and TLS SNI) and reports those that answer differently from names that cannot exist, so catch-alls, wildcards and pages with random tokens stay quiet.
 
-A fast, single-binary replacement for [VHostScan](https://github.com/codingo/VHostScan), without its false positives.
+A modern alternative to [VHostScan](https://github.com/codingo/VHostScan): concurrent, a single binary, and accurate on catch-all servers where VHostScan reports every word.
 
 ## Installation
 
