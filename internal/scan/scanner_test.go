@@ -404,3 +404,37 @@ func testCert(t *testing.T, names ...string) tls.Certificate {
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
+
+func TestRetryDelay(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	date := func(d time.Duration) string { return now.Add(d).Format(http.TimeFormat) }
+	for _, tt := range []struct {
+		retryAfter, date string
+		want             time.Duration
+	}{
+		{"", "", backoff},
+		{"5", "", 5 * time.Second},
+		{"0", "", backoff},
+		{"-5", "", backoff},
+		{"soon", "", backoff},
+		{"9223372037", "", maxRetryAfter}, // overflowed to a negative delay
+		{"99999999999999999999", "", maxRetryAfter},
+		{date(3 * time.Second), date(0), 3 * time.Second},
+		{date(time.Hour), date(0), maxRetryAfter},
+		{date(-time.Minute), date(0), backoff},
+		// The server's clock is an hour behind ours; its Date header wins.
+		{date(-time.Hour + 4*time.Second), date(-time.Hour), 4 * time.Second},
+		{date(2 * time.Second), "", 2 * time.Second}, // no Date: arrival time
+	} {
+		r := &Response{Header: http.Header{}, at: now}
+		if tt.retryAfter != "" {
+			r.Header.Set("Retry-After", tt.retryAfter)
+		}
+		if tt.date != "" {
+			r.Header.Set("Date", tt.date)
+		}
+		if got := retryDelay(r); got != tt.want {
+			t.Errorf("Retry-After %q, Date %q: got %v, want %v", tt.retryAfter, tt.date, got, tt.want)
+		}
+	}
+}

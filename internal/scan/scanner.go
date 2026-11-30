@@ -4,6 +4,7 @@ package scan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"net"
@@ -737,11 +738,25 @@ func transient(status int) bool {
 // not say. A variable so tests can shorten it.
 var backoff = time.Second
 
-// retryDelay honors Retry-After (seconds) up to maxRetryAfter.
+// retryDelay honors Retry-After, in seconds or as an HTTP date, up to
+// maxRetryAfter.
 func retryDelay(r *Response) time.Duration {
 	d := backoff
-	if n, err := strconv.Atoi(strings.TrimSpace(r.Header.Get("Retry-After"))); err == nil && n > 0 {
-		d = time.Duration(n) * time.Second
+	v := strings.TrimSpace(r.Header.Get("Retry-After"))
+	if n, err := strconv.Atoi(v); err == nil || errors.Is(err, strconv.ErrRange) {
+		if n > 0 {
+			// Clamp before multiplying: a huge value must not wrap negative.
+			d = time.Duration(min(n, int(maxRetryAfter/time.Second))) * time.Second
+		}
+	} else if t, err := http.ParseTime(v); err == nil {
+		// Measure from the server's clock when it sends one.
+		now := r.at
+		if sd, err := http.ParseTime(r.Header.Get("Date")); err == nil {
+			now = sd
+		}
+		if wait := t.Sub(now); wait > 0 {
+			d = wait
+		}
 	}
 	return min(d, maxRetryAfter)
 }
